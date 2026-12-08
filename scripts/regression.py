@@ -142,6 +142,11 @@ def check_artifacts(root: Path, build_dir: Path) -> None:
         root, build_dir, "irq1-sanity", "irq1-sanity-test.s"
     )
     game_values = check_program_artifacts(root, build_dir, "space-invaders", "main.s")
+    subprocess.run(
+        [sys.executable, str(root / "scripts" / "make_tilesheet_8x8.py"), "--check"],
+        cwd=root,
+        check=True,
+    )
 
     source = root / "src" / "environment-test.s"
     source_text = source.read_text(encoding="ascii")
@@ -310,9 +315,12 @@ def check_artifacts(root: Path, build_dir: Path) -> None:
         'screen:snapshot("mame-game-formation-player-collision.png")',
         'screen:snapshot("mame-game-over.png")',
         'screen:snapshot("mame-game-restart.png")',
-        'post_game_key("A",',
-        'post_game_key("D",',
-        'post_game_key("{SPACE}",',
+        'screen:snapshot("mame-game-ufo.png")',
+        'screen:snapshot("mame-game-live-left.png")',
+        'screen:snapshot("mame-game-live-right.png")',
+        "left_key:set_value(",
+        "right_key:set_value(",
+        "space_key:set_value(",
         "GAME_FRAME",
         "GAME_LIVES",
         "GAME_BULLET_ACTIVE",
@@ -329,8 +337,12 @@ def check_artifacts(root: Path, build_dir: Path) -> None:
         "FORMATION_BUSY",
         "game_main_loop_active",
         "program_space:write_u8",
-        "LEFT PASS",
-        "RIGHT PASS",
+        "game matrix input: PASS",
+        "game player pixel cadence: PASS",
+        "game swarm cadence: PASS",
+        "game fast swarm: PASS",
+        "game swarm edges: PASS",
+        "game UFO cadence: PASS",
         "FIRE PASS",
         "game collision: PASS",
         "ALIEN SHOT PASS",

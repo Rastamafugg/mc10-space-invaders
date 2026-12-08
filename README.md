@@ -334,13 +334,14 @@ images as `build/mame-snapshots/mame-game-initial.png`,
 `mame-game-shield-damage.png`, `mame-game-player-hit.png`,
 `mame-game-descent-shield-clear.png`,
 `mame-game-formation-player-collision.png`, `mame-game-over.png`, and
-`mame-game-restart.png`. It then posts A and D key events, verifies player
-movement, posts `{SPACE}`, verifies the bullet launch state, and waits for that
-bullet to remove a live alien and increase the score. It then verifies a
+`mame-game-restart.png`. It then drives A and D through the emulated keyboard
+matrix and checks each field for held movement, reversal, and release. It
+presses Space through the matrix, verifies the bullet launch state, and waits
+for that bullet to remove a live alien and increase the score. It then verifies a
 naturally activated alien shot and uses deterministic MAME memory fixtures for
 shield damage, player damage, formation descent, formation/player collision,
 and final-life game over. The game-over fixture checks rendered red title and
-yellow restart-instruction pixels, posts `{SPACE}`, and verifies that the game
+yellow restart-instruction pixels, presses Space, and verifies that the game
 returns to three lives, zero score, active shields, the player ship, and no
 active projectiles. A successful run prints movement, firing, alien-shot,
 collision, shield-damage, player-damage, formation-descent, shield-clear,
@@ -388,24 +389,29 @@ MC-10 RAM in MAME.
 
 ### Manual MAME play
 
-Use `mame-manual-play.ps1` for an interactive session. It builds the current
-game cassette unless `-SkipBuild` is supplied, mounts it in MAME, posts
-`CLOADM{ENTER}`, starts the cassette, waits for the actual end of the image plus
-30 emulated frames, posts `EXEC{ENTER}`, and leaves MAME open. MAME runs at the
-requested accelerated load speed, which defaults to 4x, then the Lua script
-restores normal-speed throttling when the game loop reaches `$502C-$503B`.
+Use `mame-manual-play.ps1` for an interactive session. By default, it builds
+the game and starts MAME unthrottled. After the MC-10 BASIC prompt appears, the
+Lua loader copies `build/space-invaders.bin` into RAM at `$5000` and starts
+execution there. MAME has no cassette image mounted and returns to 1x as soon
+as the game loop is active.
 
 ```powershell
 .\mame-manual-play.ps1
+.\mame-manual-play.ps1 -BinPath .\build\my-build\space-invaders.bin
+.\mame-manual-play.ps1 -Cassette -LoadSpeed 4
 ```
 
-The main parameters are `-LoadSpeed 4`, `-MamePath`, `-RomPath`, and
-`-SkipBuild`. The defaults use `E:\tools\mame0289-bin\mame.exe` and the local
-ROM directories used by this project; set `MC10_MAME` and
-`MC10_MAME_ROMPATH` for another installation. During play, `A` and `D` move,
-Space fires, and Space restarts after game over. The loader must wait for the
-current cassette's end position; posting `EXEC` at a shorter fixed timeout
-leaves the MC-10 in its cassette search state.
+Use `-SkipBuild` to reuse the default build. Use `-BinPath` or
+`MC10_MAME_GAME_BIN` to launch another existing binary without building.
+`-Cassette` mounts the `.c10` tape, runs `CLOADM`, and waits for the tape
+to finish before running `EXEC`. `-LoadSpeed` controls cassette loading speed
+and defaults to 4x.
+
+The launcher defaults to `E:\tools\mame0289-bin\mame.exe` and the project's
+local ROM directories. Use `-MamePath` or `MC10_MAME` for another MAME
+installation, and `-RomPath` or `MC10_MAME_ROMPATH` to locate its ROM.
+Press Enter to start play from the calibration demo. During play, `A` and
+`D` move, Space fires, and Space restarts after game over.
 
 ## Current test program
 

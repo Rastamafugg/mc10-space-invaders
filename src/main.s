@@ -16,6 +16,23 @@ CG3_GYBR        EQU     $24
 SCREEN_BYTES    EQU     $0C00
 BACKGROUND_COLOR EQU   $02        ; GYBR blue
 BACKGROUND_BYTE  EQU   $AA        ; four blue pixels
+SHIP_MAX_X      EQU     120         ; left pixel of an eight-pixel ship
+SHIP_WIDTH      EQU     8
+PLAYER_BARREL   EQU     3
+PLAYER_START_X  EQU     60
+BONUS_STEP      EQU     4           ; fields per pixel
+MARCH_MIN       EQU     6           ; five staged rows plus one idle field
+ALIEN_COLUMNS   EQU     11
+ALIEN_ROWS      EQU     5
+ALIEN_PITCH     EQU     10
+PLAYER_Y        EQU     82
+PLAYER_HEIGHT   EQU     5
+BONUS_HEIGHT    EQU     4           ; begins at scanline zero
+SHOT_HEIGHT     EQU     5
+SHIELD_Y        EQU     70
+SHIELD_HEIGHT   EQU     7
+SHIELD_X        EQU     2           ; byte columns 2, 10, 18, 26
+GROUND_Y        EQU     88
 
 ; MC6803 timer and keyboard registers.
 TIMER_CSR       EQU     $0008
@@ -37,20 +54,20 @@ GAME_SCORE_2    EQU     $00E4       ; decimal tens
 GAME_SCORE_3    EQU     $00E5       ; decimal ones
 GAME_LIVES      EQU     $00E6
 GAME_OVER       EQU     $00E7
-GAME_PLAYER_X   EQU     $00E8       ; byte coordinate, four pixels
-GAME_BULLET_X   EQU     $00E9
+GAME_PLAYER_X   EQU     $00E8       ; left pixel, 0..120
+GAME_BULLET_X   EQU     $00E9       ; laser pixel, 0..127
 GAME_BULLET_Y   EQU     $00EA
 GAME_BULLET_ACTIVE EQU  $00EB
 GAME_ALIEN_SHOT_X EQU    $00EC
 GAME_ALIEN_SHOT_Y EQU    $00ED
 GAME_ALIEN_SHOT_ACTIVE EQU $00EE
 GAME_ALIEN_SHOT_TICK EQU  $00EF
-GAME_INVADER_X  EQU     $00F0       ; leftmost pixel coordinate, 8..20
+GAME_INVADER_X  EQU     $00F0       ; column-zero origin, modulo 256
 GAME_INVADER_Y  EQU     $00F1       ; top pixel coordinate
 GAME_INVADER_DIR EQU     $00F2       ; 1=right, 0=left
 GAME_INVADER_TICK EQU   $00F3
 GAME_ANIM       EQU     $00F4
-GAME_BONUS_X    EQU     $00F5
+GAME_BONUS_X    EQU     $00F5       ; left pixel, 0..120
 GAME_BONUS_ACTIVE EQU   $00F6
 GAME_BONUS_DIR  EQU     $00F7
 GAME_BONUS_TICK EQU     $00F8
@@ -156,8 +173,8 @@ BULLET_OLD_PASS EQU     $4C93
 BULLET_NEW_PASS EQU     $4C94
 PLAYER_DIRTY    EQU     $4C95
 PROJECTILE_BASE EQU     $4C96       ; saved background for the current projectile
-BULLET_BASE     EQU     $4C98       ; three bytes each, top to bottom
-SHOT_BASE       EQU     $4C9B
+BULLET_BASE     EQU     $4CAC       ; five bytes each, top to bottom
+SHOT_BASE       EQU     $4CB1
 ROW_COPY_Y      EQU     $4C9E
 ROW_COPY_HEIGHT EQU     $4C9F
 BEAM_TRANSITION EQU     $4CA0       ; whole-screen initialize/game-over
@@ -170,6 +187,11 @@ BONUS_ERASED    EQU     $4CA8
 STAGE_TABLE_OFFSET EQU  $4CA9
 PROJECTILE_ACTION EQU   $4CAA
 ROW_COLUMNS     EQU     $4CAB
+ALIEN_COUNT     EQU     $4CB6
+ALIEN_LEFT      EQU     $4CB7       ; pixel offsets of the outer live columns
+ALIEN_RIGHT     EQU     $4CB8
+GAME_MOVE_KEYS  EQU     $4CB9       ; previous field: bit 0=A, bit 1=D
+GAME_MOVE_DIR   EQU     $4CBA       ; -1=left, 0=stopped, +1=right
 ROW_STAGE       EQU     $4D00       ; five 32-byte CG3 scanlines
 
 BEAM_MIDDLE     EQU     $24F6
@@ -302,6 +324,8 @@ game_initialize = *
         STAA    GAME_ALIEN_SHOT_ACTIVE
         STAA    GAME_BONUS_ACTIVE
         STAA    GAME_FIRE_LATCH
+        STAA    GAME_MOVE_KEYS
+        STAA    GAME_MOVE_DIR
         STAA    GAME_INVADER_TICK
         STAA    GAME_ALIEN_SHOT_TICK
         STAA    GAME_BONUS_TICK
@@ -318,7 +342,7 @@ game_initialize = *
         STAA    BEAM_ZONE
         LDAA    #$03
         STAA    GAME_LIVES
-        LDAA    #$0F
+        LDAA    #PLAYER_START_X
         STAA    GAME_PLAYER_X
         LDAA    #$08
         STAA    GAME_INVADER_X
@@ -342,6 +366,7 @@ game_initialize = *
         JSR     game_draw_formation
         JSR     game_wait_lower_transition
         JSR     game_draw_player
+        JSR     game_draw_ground
         JSR     game_draw_score
         JSR     game_draw_lives
         JSR     game_sync_dynamic_draw_state
@@ -385,7 +410,12 @@ game_resume_next_field = *
 game_initialize_aliens = *
         LDX     #ALIEN_LIVE
         LDAA    #$01
-        LDAB    #$37                    ; 5 x 11
+        LDAB    #ALIEN_ROWS*ALIEN_COLUMNS
+        STAB    ALIEN_COUNT
+        CLR     ALIEN_LEFT
+        LDAA    #(ALIEN_COLUMNS-1)*ALIEN_PITCH
+        STAA    ALIEN_RIGHT
+        LDAA    #1
 game_initialize_aliens_loop = *
         STAA    0,X
         INX
@@ -421,13 +451,15 @@ game_calibration_initialize = *
         STAA    ALIEN_LIVE+46
         STAA    ALIEN_LIVE+52
         STAA    ALIEN_LIVE+54
+        LDAA    #42                    ; thirteen holes in the calibration formation
+        STAA    ALIEN_COUNT
         LDAA    #$01
         STAA    GAME_RENDER_MODE
         JSR     game_draw_formation
 
         ; Keep all four moving-object classes active throughout the witness.
         LDAA    GAME_PLAYER_X
-        INCA
+        ADDA    #PLAYER_BARREL
         STAA    GAME_BULLET_X
         LDAA    #$40
         STAA    GAME_BULLET_Y
@@ -441,7 +473,7 @@ game_calibration_initialize = *
         STAA    GAME_ALIEN_SHOT_TICK
         LDAA    #$01
         STAA    GAME_ALIEN_SHOT_ACTIVE
-        LDAA    #$1C
+        LDAA    #112
         STAA    GAME_BONUS_X
         CLRA
         STAA    GAME_BONUS_DIR
@@ -483,14 +515,11 @@ game_draw_calibration_status = *
 game_update_calibration_demo = *
         INC     GAME_DEMO_TICK
 
-        ; Move the player every other update between two safe endpoints.
-        LDAA    GAME_DEMO_TICK
-        BITA    #$01
-        BNE     game_demo_player_done
+        ; Exercise every horizontal phase at the gameplay sweep rate.
         LDAA    GAME_DEMO_PLAYER_DIR
         BEQ     game_demo_player_left
         LDAA    GAME_PLAYER_X
-        CMPA    #$1A
+        CMPA    #SHIP_MAX_X
         BCS     game_demo_player_right_step
         CLRA
         STAA    GAME_DEMO_PLAYER_DIR
@@ -504,11 +533,9 @@ game_demo_player_right_step = *
         BRA     game_demo_player_done
 game_demo_player_left = *
         LDAA    GAME_PLAYER_X
-        CMPA    #$04
-        BCC     game_demo_player_left_step
+        BNE     game_demo_player_left_step
         LDAA    #$01
         STAA    GAME_DEMO_PLAYER_DIR
-        INCA
         STAA    GAME_PLAYER_X
         BRA     game_demo_player_done
 game_demo_player_left_step = *
@@ -520,7 +547,7 @@ game_demo_player_done = *
         LDAA    GAME_BULLET_Y
         BNE     game_demo_bullet_step
         LDAA    GAME_PLAYER_X
-        INCA
+        ADDA    #PLAYER_BARREL
         STAA    GAME_BULLET_X
         LDAA    #$40
         STAA    GAME_BULLET_Y
@@ -539,15 +566,15 @@ game_demo_bullet_done = *
 game_demo_shot_store = *
         STAA    GAME_ALIEN_SHOT_Y
 
-        ; Move the bonus ship in the opposite direction.
+        ; Sweep the bonus ship at the gameplay flight rate.
         INC     GAME_BONUS_TICK
         LDAA    GAME_BONUS_TICK
-        BITA    #$01
+        BITA    #BONUS_STEP-1
         BNE     game_demo_bonus_done
         LDAA    GAME_BONUS_DIR
         BEQ     game_demo_bonus_left
         LDAA    GAME_BONUS_X
-        CMPA    #$1D
+        CMPA    #SHIP_MAX_X
         BCS     game_demo_bonus_right_step
         CLRA
         STAA    GAME_BONUS_DIR
@@ -561,8 +588,8 @@ game_demo_bonus_right_step = *
         BRA     game_demo_bonus_done
 game_demo_bonus_left = *
         LDAA    GAME_BONUS_X
-        CMPA    #$03
-        BCC     game_demo_bonus_left_step
+        TSTA
+        BNE     game_demo_bonus_left_step
         LDAA    #$01
         STAA    GAME_BONUS_DIR
         INCA
@@ -760,14 +787,6 @@ game_update_playing = *
         LDAA    GAME_OVER
         BNE     game_update_done
         INC     GAME_FRAME
-        LDAA    GAME_FRAME
-        BITA    #$07
-        BNE     game_update_done
-        LDAA    FORMATION_BUSY
-        BNE     game_update_done
-        LDAA    ROW_KILLED
-        BPL     game_update_done
-        JSR     game_begin_formation_animation
 game_update_done = *
         RTS
 
@@ -802,27 +821,61 @@ game_restart_done = *
 game_keyboard = *
         LDAA    #$FF
         STAA    PORT1_DDR
+        CLRB
 
         LDAA    #$FD                    ; PB1/PA0: A
         STAA    PORT1
         LDAA    KEYBOARD_ROWS
         BITA    #$01
-        BNE     game_keyboard_right
-        LDAA    GAME_PLAYER_X
-        BEQ     game_keyboard_right
-        DECA
-        STAA    GAME_PLAYER_X
+        BNE     game_keyboard_scan_right
+        INCB
 
-game_keyboard_right = *
+game_keyboard_scan_right = *
         LDAA    #$EF                    ; PB4/PA0: D
         STAA    PORT1
         LDAA    KEYBOARD_ROWS
         BITA    #$01
-        BNE     game_keyboard_fire
+        BNE     game_keyboard_direction
+        ADDB    #$02
+
+game_keyboard_direction = *
+        TBA
+        CMPB    #$03
+        BNE     game_keyboard_save_keys
+        ; With both held, XOR gives the new press bits. If neither or
+        ; both are new, preserve the current direction.
+        EORA    GAME_MOVE_KEYS
+game_keyboard_save_keys = *
+        STAB    GAME_MOVE_KEYS
+        CMPA    #$01
+        BEQ     game_keyboard_choose_left
+        CMPA    #$02
+        BEQ     game_keyboard_choose_right
+        TSTB
+        BNE     game_keyboard_apply
+        CLRA
+        BRA     game_keyboard_save_dir
+game_keyboard_choose_left = *
+        LDAA    #$FF
+        BRA     game_keyboard_save_dir
+game_keyboard_choose_right = *
+        LDAA    #$01
+game_keyboard_save_dir = *
+        STAA    GAME_MOVE_DIR
+game_keyboard_apply = *
+        LDAA    GAME_MOVE_DIR
+        BEQ     game_keyboard_fire
+        BMI     game_keyboard_left
         LDAA    GAME_PLAYER_X
-        CMPA    #$1D                    ; player is three bytes wide
+        CMPA    #SHIP_MAX_X
         BCC     game_keyboard_fire
         INCA
+        BRA     game_keyboard_store_x
+game_keyboard_left = *
+        LDAA    GAME_PLAYER_X
+        BEQ     game_keyboard_fire
+        DECA
+game_keyboard_store_x = *
         STAA    GAME_PLAYER_X
 
 game_keyboard_fire = *
@@ -838,9 +891,9 @@ game_keyboard_fire = *
         LDAA    GAME_BULLET_ACTIVE
         BNE     game_keyboard_done
         LDAA    GAME_PLAYER_X
-        INCA
+        ADDA    #PLAYER_BARREL
         STAA    GAME_BULLET_X
-        LDAA    #$4E                    ; above player, below shields
+        LDAA    #PLAYER_Y-SHOT_HEIGHT+1  ; update moves up before the first draw
         STAA    GAME_BULLET_Y
         LDAA    #$01
         STAA    GAME_BULLET_ACTIVE
@@ -999,11 +1052,15 @@ game_plan_projectile_pair = *
         ORAA    GAME_ALIEN_SHOT_ACTIVE
         BEQ     game_plan_projectile_pair_done
         LDAA    DRAW_BULLET_X
+        LSRA
+        LSRA
         CMPA    DRAW_SHOT_X
         BEQ     game_plan_projectiles_share_column
         CMPA    SHOT_NEXT_X
         BEQ     game_plan_projectiles_share_column
         LDAA    BULLET_NEXT_X
+        LSRA
+        LSRA
         CMPA    DRAW_SHOT_X
         BEQ     game_plan_projectiles_share_column
         CMPA    SHOT_NEXT_X
@@ -1031,7 +1088,7 @@ game_plan_projectile = *
 game_plan_old_projectile = *
         LDAA    2,X
         TAB
-        ADDB    #3
+        ADDB    #SHOT_HEIGHT
         JSR     game_classify_span
         STAA    WORK_TEMP
 game_plan_new_projectile = *
@@ -1039,7 +1096,7 @@ game_plan_new_projectile = *
         BEQ     game_plan_projectile_done
         LDAA    WORK_Y
         TAB
-        ADDB    #3
+        ADDB    #SHOT_HEIGHT
         JSR     game_classify_span
         STAA    WORK_TEMP2
         LDAA    WORK_TEMP
@@ -1057,31 +1114,12 @@ game_plan_projectile_done = *
 
 game_render_player_erase = *
         LDAA    GAME_PLAYER_X
-        SUBA    DRAW_PLAYER_X
+        CMPA    DRAW_PLAYER_X
         BEQ     game_render_player_erase_done
         INC     PLAYER_DIRTY
-        LDAB    DRAW_PLAYER_X
-        TSTA
-        BPL     game_render_player_clamp
-        NEGA
-        CMPA    #3
-        BCC     game_render_player_clamp
-        ; The new ship covers the left bytes of the old span. Clear only
-        ; its right tail. For larger jumps clear the entire old span.
-        LDAB    GAME_PLAYER_X
-        ADDB    #3
-game_render_player_clamp = *
-        CMPA    #3
-        BLS     game_render_player_clear
-        LDAA    #3
-game_render_player_clear = *
-        STAB    WORK_XBYTE
-        STAA    WORK_WIDTH
-        LDAA    #82
-        STAA    WORK_Y
-        LDAA    #5
-        STAA    WORK_HEIGHT
-        JMP     game_clear_rect
+        CLR     GAME_RENDER_MODE
+        LDAA    DRAW_PLAYER_X
+        JMP     game_draw_player_at
 game_render_player_erase_done = *
         RTS
 
@@ -1110,7 +1148,6 @@ game_render_bonus_erase_old = *
         INC     BONUS_ERASED
         CLR     GAME_RENDER_MODE
         LDAA    DRAW_BONUS_X
-        STAA    WORK_XBYTE
         JMP     game_draw_bonus_at
 game_render_bonus_erase_done = *
         RTS
@@ -1128,7 +1165,6 @@ game_render_bonus_paint = *
         STAA    GAME_RENDER_MODE
         LDAA    GAME_BONUS_X
         STAA    DRAW_BONUS_X
-        STAA    WORK_XBYTE
         JMP     game_draw_bonus_at
 game_render_bonus_draw_done = *
         RTS
@@ -1180,23 +1216,35 @@ game_render_shot_done = *
 game_bullet_blit_setup = *
         LDX     #BULLET_BASE
         STX     PROJECTILE_BASE
-        LDX     #player_bullet_sprite
-        STX     WORK_SPRITE
         LDD     DRAW_BULLET_X
-        STD     WORK_XBYTE
+        STAB    WORK_Y
+        TAB
+        LSRA
+        LSRA
+        STAA    WORK_XBYTE
+        ANDB    #3
+        ASLB
+        LDX     #bullet_sprite_ptrs
+        ABX
+        LDX     0,X
+        STX     WORK_SPRITE
         RTS
 
 game_shot_blit_setup = *
         LDX     #SHOT_BASE
         STX     PROJECTILE_BASE
-        LDX     #alien_shot_sprite
-        STX     WORK_SPRITE
         LDD     DRAW_SHOT_X
         STD     WORK_XBYTE
+        LDX     #alien_shot_a_sprite
+        BITB    #1
+        BEQ     game_shot_sprite_ready
+        LDX     #alien_shot_b_sprite
+game_shot_sprite_ready = *
+        STX     WORK_SPRITE
         RTS
 
-; The usual projectile footprint is clear of the player and bonus layers.
-; Save or restore its three scanline bytes directly in that case.
+; Save and restore five scanlines in pairs plus a tail. For painting, the
+; sprite stream contains a keep mask and the lit pixel values for each row.
 game_projectile_fast = *
         TSTA
         BEQ     game_projectile_fast_restore
@@ -1207,25 +1255,64 @@ game_projectile_fast = *
         STD     0,X
         LDX     WORK_ADDR
         LDAA    64,X
+        LDAB    96,X
         LDX     PROJECTILE_BASE
-        STAA    2,X
+        STD     2,X
+        LDX     WORK_ADDR
+        LDAA    128,X
+        LDX     PROJECTILE_BASE
+        STAA    4,X
+        STS     BLIT_SAVED_SP
         LDX     WORK_SPRITE
-        BRA     game_projectile_fast_write
+        TXS
+        LDX     WORK_ADDR
+        PULA
+        ANDA    0,X
+        STAA    GAME_TEMP
+        PULA
+        ORAA    GAME_TEMP
+        STAA    0,X
+        PULA
+        ANDA    32,X
+        STAA    GAME_TEMP
+        PULA
+        ORAA    GAME_TEMP
+        STAA    32,X
+        PULA
+        ANDA    64,X
+        STAA    GAME_TEMP
+        PULA
+        ORAA    GAME_TEMP
+        STAA    64,X
+        PULA
+        ANDA    96,X
+        STAA    GAME_TEMP
+        PULA
+        ORAA    GAME_TEMP
+        STAA    96,X
+        PULA
+        ANDA    128,X
+        STAA    GAME_TEMP
+        PULA
+        ORAA    GAME_TEMP
+        STAA    128,X
+        LDS     BLIT_SAVED_SP
+        RTS
 game_projectile_fast_restore = *
         LDX     PROJECTILE_BASE
-game_projectile_fast_write = *
         LDD     0,X
         LDX     WORK_ADDR
         STAA    0,X
         STAB    32,X
         LDX     PROJECTILE_BASE
-        TST     PROJECTILE_ACTION
-        BEQ     game_projectile_fast_tail
-        LDX     WORK_SPRITE
-game_projectile_fast_tail = *
-        LDAA    2,X
+        LDD     2,X
         LDX     WORK_ADDR
         STAA    64,X
+        STAB    96,X
+        LDX     PROJECTILE_BASE
+        LDAA    4,X
+        LDX     WORK_ADDR
+        STAA    128,X
         RTS
 
 ; Keep saved terrain beneath projectiles. The general path clips repaints
@@ -1236,14 +1323,16 @@ game_projectile_blit = *
         CMPA    #2
         BEQ     game_projectile_slow
         LDAB    WORK_Y
-        CMPB    #4
+        CMPB    #BONUS_HEIGHT
         BCS     game_projectile_slow
-        CMPB    #80
-        BCS     game_projectile_fast
-        CMPB    #87
-        BCC     game_projectile_fast
+        CMPB    #PLAYER_Y-SHOT_HEIGHT+1
+        BCS     game_projectile_blit_fast
+        CMPB    #PLAYER_Y+PLAYER_HEIGHT
+        BCS     game_projectile_slow
+game_projectile_blit_fast = *
+        JMP     game_projectile_fast
 game_projectile_slow = *
-        LDAA    #3
+        LDAA    #SHOT_HEIGHT
         STAA    WORK_TEMP
 game_projectile_blit_line = *
         LDAA    PROJECTILE_ACTION
@@ -1260,7 +1349,8 @@ game_projectile_paint = *
         LDX     PROJECTILE_BASE
         STAA    0,X
         LDX     WORK_SPRITE
-        LDAA    0,X
+        ANDA    0,X
+        ORAA    1,X
         BRA     game_projectile_store
 game_projectile_restore = *
         LDX     PROJECTILE_BASE
@@ -1268,21 +1358,19 @@ game_projectile_restore = *
 game_projectile_store = *
         LDX     WORK_ADDR
         LDAB    WORK_Y
-        CMPB    #4
+        CMPB    #BONUS_HEIGHT
         BCC     game_projectile_check_player
         INC     BONUS_DIRTY
         TST     PROJECTILE_ACTION
         BNE     game_projectile_store_byte
         TST     BONUS_ERASED
         BEQ     game_projectile_store_byte
-        LDAB    WORK_XBYTE
-        SUBB    DRAW_BONUS_X
-        CMPB    #2
+        LDAB    DRAW_BONUS_X
         BRA     game_projectile_check_erased_ship
 game_projectile_check_player = *
-        CMPB    #82
+        CMPB    #PLAYER_Y
         BCS     game_projectile_store_byte
-        CMPB    #87
+        CMPB    #PLAYER_Y+PLAYER_HEIGHT
         BCC     game_projectile_store_byte
         INC     PLAYER_DIRTY
         ; Ship pixels are redrawn as the top layer, even when stationary.
@@ -1292,10 +1380,9 @@ game_projectile_check_player = *
         LDAB    GAME_PLAYER_X
         CMPB    DRAW_PLAYER_X
         BEQ     game_projectile_store_byte
-        LDAB    WORK_XBYTE
-        SUBB    DRAW_PLAYER_X
-        CMPB    #3
+        LDAB    DRAW_PLAYER_X
 game_projectile_check_erased_ship = *
+        JSR     game_projectile_in_ship_span
         BCC     game_projectile_store_byte
         LDAA    #BACKGROUND_BYTE
 game_projectile_store_byte = *
@@ -1303,6 +1390,7 @@ game_projectile_store_byte = *
 game_projectile_blit_next = *
         INC     WORK_Y
         LDX     WORK_SPRITE
+        INX
         INX
         STX     WORK_SPRITE
         LDX     PROJECTILE_BASE
@@ -1315,6 +1403,25 @@ game_projectile_blit_next = *
         BEQ     game_projectile_blit_done
         JMP     game_projectile_blit_line
 game_projectile_blit_done = *
+        RTS
+
+; B is the old ship pixel X. Compare the projectile byte against its
+; two-byte aligned or three-byte shifted footprint, preserving A and X.
+game_projectile_in_ship_span = *
+        BITB    #3
+        BNE     game_projectile_shifted_ship
+        LSRB
+        LSRB
+        NEGB
+        ADDB    WORK_XBYTE
+        CMPB    #2
+        RTS
+game_projectile_shifted_ship = *
+        LSRB
+        LSRB
+        NEGB
+        ADDB    WORK_XBYTE
+        CMPB    #3
         RTS
 
 game_repaint_formation_projectiles = *
@@ -1338,13 +1445,11 @@ game_repaint_formation_shot = *
         JSR     game_shot_blit_setup
 game_repaint_formation_projectile = *
         LDAA    WORK_Y
-        ADDA    #2
         SUBA    ROW_COPY_Y
         CMPA    ROW_COPY_HEIGHT
         BCS     game_repaint_formation_overlap
-        SUBA    #2
-        CMPA    ROW_COPY_HEIGHT
-        BCC     game_repaint_formation_done
+        CMPA    #256-SHOT_HEIGHT+1
+        BCS     game_repaint_formation_done
 game_repaint_formation_overlap = *
         LDAA    #2
         STAA    PROJECTILE_ACTION
@@ -1464,10 +1569,6 @@ game_describe_formation_row = *
 game_stage_save_old = *
         STAA    ROW_OLD_Y
         LDAA    #$05
-        LDAB    WORK_ROW
-        BNE     game_stage_save_height
-        DECA
-game_stage_save_height = *
         STAA    ROW_HEIGHT
 
         LDAA    ROW_Y
@@ -1499,7 +1600,7 @@ game_stage_fill = *
         LDAB    WORK_ROW
         CMPB    #$03
         BCS     game_stage_select_frame
-        ASLA                            ; squid pointer group
+        ASLA                            ; octopus pointer group
 game_stage_select_frame = *
         LDAB    GAME_ANIM
         BEQ     game_stage_frame_ready
@@ -1509,7 +1610,7 @@ game_stage_frame_ready = *
         STAA    STAGE_TABLE_OFFSET
         LDAA    GAME_INVADER_X
         STAA    WORK_XBYTE
-        LDAA    #$0B
+        LDAA    #ALIEN_COLUMNS
         STAA    ROW_COLUMNS
 game_draw_formation_live_col = *
         LDX     WORK_ROW_PTR
@@ -1521,7 +1622,7 @@ game_draw_formation_live_col = *
         JSR     game_stage_alien
 game_stage_next_col = *
         LDAA    WORK_XBYTE
-        ADDA    #$0A
+        ADDA    #ALIEN_PITCH
         STAA    WORK_XBYTE
         DEC     ROW_COLUMNS
         BEQ     game_stage_row_ready
@@ -1581,9 +1682,6 @@ game_stage_alien = *
         PULA
         PULB
         STD     97,X
-        LDAA    ROW_HEIGHT
-        CMPA    #$04
-        BEQ     game_stage_alien_done
         PULA
         EORA    128,X
         STAA    128,X
@@ -1604,9 +1702,6 @@ game_stage_alien_aligned = *
         PULA
         PULB
         STD     96,X
-        LDAA    ROW_HEIGHT
-        CMPA    #$04
-        BEQ     game_stage_alien_done
         PULA
         PULB
         STD     128,X
@@ -1651,8 +1746,7 @@ game_commit_formation_row = *
 game_commit_new_row = *
         LDAA    ROW_Y
         STAA    ROW_COPY_Y
-        LDAB    ROW_HEIGHT
-        STAB    ROW_COPY_HEIGHT
+        JSR     game_formation_copy_height
         JSR     game_formation_screen_address
         STS     BLIT_SAVED_SP
         LDS     #ROW_STAGE-1
@@ -1707,11 +1801,9 @@ game_copy_formation_line = *
         STD     30,X
         LDAB    #$20
         ABX
-        DEC     ROW_COPY_HEIGHT
+        DEC     WORK_TEMP
         BNE     game_copy_formation_line
         LDS     BLIT_SAVED_SP
-        LDAA    ROW_HEIGHT
-        STAA    ROW_COPY_HEIGHT
         JSR     game_repaint_formation_projectiles
         LDX     #ROW_VISIBLE_Y
         LDAB    WORK_ROW
@@ -1723,16 +1815,29 @@ game_copy_formation_line = *
 
 game_clear_formation_row = *
         STAA    ROW_COPY_Y
-        LDAB    ROW_HEIGHT
-        STAB    ROW_COPY_HEIGHT
+        JSR     game_formation_copy_height
         JSR     game_formation_screen_address
 game_clear_formation_line = *
         JSR     game_clear_scanline
-        DEC     ROW_COPY_HEIGHT
+        DEC     WORK_TEMP
         BNE     game_clear_formation_line
-        LDAA    ROW_HEIGHT
-        STAA    ROW_COPY_HEIGHT
         JMP     game_repaint_formation_projectiles
+
+; A bottom row can overlap the cannon before the next descent forces a
+; life loss. Clip its blit so the ground and HUD remain persistent.
+game_formation_copy_height = *
+        LDAB    ROW_HEIGHT
+        CMPA    #GROUND_Y-4
+        BCS     game_formation_copy_height_ready
+        PSHA
+        NEGA
+        ADDA    #GROUND_Y
+        TAB
+        PULA
+game_formation_copy_height_ready = *
+        STAB    ROW_COPY_HEIGHT
+        STAB    WORK_TEMP
+        RTS
 
 game_formation_screen_address = *
         ASLA
@@ -1800,10 +1905,6 @@ game_reset_clear_row = *
         LDAA    0,X
         STAA    ROW_OLD_Y
         LDAA    #$05
-        TSTB
-        BNE     game_reset_clear_height
-        DECA
-game_reset_clear_height = *
         STAA    ROW_HEIGHT
         LDAA    ROW_OLD_Y
         BMI     game_reset_next_row
@@ -1870,35 +1971,111 @@ game_wait_formation_done = *
 
 game_draw_player = *
         LDAA    GAME_PLAYER_X
-        STAA    WORK_XBYTE
 game_draw_player_at = *
-        LDAA    #82
-        STAA    WORK_Y
-        LDX     #player_sprite
-        STX     WORK_SPRITE
-        LDAA    #5
-        STAA    WORK_HEIGHT
-        BRA     game_draw_aligned_3
+        LDAB    #PLAYER_Y
+        STAB    WORK_Y
+        LDX     #player_sprite_ptrs
+        BRA     game_ship_setup
 game_draw_bonus_at = *
-        LDAA    #1
-        STAA    WORK_Y
-        LDX     #bonus_sprite
-        STX     WORK_SPRITE
-        LDAA    #3
-        STAA    WORK_HEIGHT
-        LDAA    #2
-        BRA     game_draw_aligned
-game_draw_aligned_3 = *
-        LDAA    #3
-game_draw_aligned = *
-        STAA    WORK_WIDTH
-        LDAA    GAME_RENDER_MODE
-        BNE     game_draw_aligned_sprite
-        JMP     game_clear_rect
-game_draw_aligned_sprite = *
-        JSR     game_set_draw_address
-        JMP     game_draw_byte_sprite
+        CLR     WORK_Y
+        LDX     #bonus_sprite_ptrs
+        BITA    #4
+        BEQ     game_ship_setup
+        LDX     #bonus_sprite_ptrs+8
 
+; Use the phase to select the sprite and exact byte footprint.
+game_ship_setup = *
+        TAB
+        LSRA
+        LSRA
+        STAA    WORK_XBYTE
+        ANDB    #3
+        STAB    WORK_WIDTH
+        ASLB
+        ABX
+        LDX     0,X
+        STX     WORK_SPRITE
+        JSR     game_set_draw_address
+        LDX     WORK_ADDR
+        TST     GAME_RENDER_MODE
+        BEQ     game_ship_erase
+        STS     BLIT_SAVED_SP
+        LDS     WORK_SPRITE
+        DES
+        TST     WORK_WIDTH
+        BEQ     game_ship_draw_aligned
+game_ship_draw_shifted = *
+        PULA
+        PULB
+        STD     0,X
+        PULA
+        STAA    2,X
+        PULA
+        PULB
+        STD     32,X
+        PULA
+        STAA    34,X
+        PULA
+        PULB
+        STD     64,X
+        PULA
+        STAA    66,X
+        PULA
+        PULB
+        STD     96,X
+        PULA
+        STAA    98,X
+        TST     WORK_Y
+        BEQ     game_ship_draw_done
+        PULA
+        PULB
+        STD     128,X
+        PULA
+        STAA    130,X
+        BRA     game_ship_draw_done
+game_ship_draw_aligned = *
+        PULA
+        PULB
+        STD     0,X
+        PULA
+        PULB
+        STD     32,X
+        PULA
+        PULB
+        STD     64,X
+        PULA
+        PULB
+        STD     96,X
+        TST     WORK_Y
+        BEQ     game_ship_draw_done
+        PULA
+        PULB
+        STD     128,X
+game_ship_draw_done = *
+        LDS     BLIT_SAVED_SP
+        RTS
+
+game_ship_erase = *
+        LDD     #$AAAA
+        STD     0,X
+        STD     32,X
+        STD     64,X
+        STD     96,X
+        TST     WORK_Y
+        BEQ     game_ship_erase_phase
+        STD     128,X
+game_ship_erase_phase = *
+        TST     WORK_WIDTH
+        BEQ     game_ship_erase_done
+        STAA    2,X
+        STAA    34,X
+        STAA    66,X
+        STAA    98,X
+        TST     WORK_Y
+        BEQ     game_ship_erase_done
+        STAA    130,X
+game_ship_erase_done = *
+        RTS
 
 game_set_draw_address = *
         LDAA    WORK_Y
@@ -1944,13 +2121,13 @@ game_draw_byte_col = *
 ; Initial shield structures are persistent pixels in video RAM. Damage writes
 ; background pixels into them, producing the arcade-style burrowing holes.
 game_draw_shields = *
-        LDAA    #$03
+        LDAA    #4
         STAA    WORK_WIDTH
-        LDAA    #$07
+        LDAA    #SHIELD_HEIGHT
         STAA    WORK_HEIGHT
-        LDAA    #$46                    ; closer to the player
+        LDAA    #SHIELD_Y
         STAA    WORK_Y
-        LDAA    #$04
+        LDAA    #SHIELD_X
         STAA    WORK_XBYTE
         LDAA    #$04
         STAA    WORK_TEMP2
@@ -1960,7 +2137,7 @@ game_draw_shields_loop = *
         JSR     game_set_draw_address
         JSR     game_draw_byte_sprite
         LDAA    WORK_XBYTE
-        ADDA    #$07
+        ADDA    #8
         STAA    WORK_XBYTE
         DEC     WORK_TEMP2
         BNE     game_draw_shields_loop
@@ -1968,29 +2145,35 @@ game_draw_shields_loop = *
 
 game_clear_shields = *
         CLR     GAME_SHIELDS_ACTIVE
-        LDAA    #$09
+        LDAA    #SHIELD_HEIGHT
         STAA    WORK_TEMP
-        LDX     #SCREEN+$0883         ; byte 3 of row 68
+        LDX     #SCREEN+SHIELD_Y*32+SHIELD_X
 game_clear_shield_line = *
         LDD     #$AAAA
         STD     0,X
         STD     2,X
-        STD     4,X
-        STD     6,X
         STD     8,X
         STD     10,X
-        STD     12,X
-        STD     14,X
         STD     16,X
         STD     18,X
-        STD     20,X
-        STD     22,X
         STD     24,X
         STD     26,X
         LDAB    #32
         ABX
         DEC     WORK_TEMP
         BNE     game_clear_shield_line
+        RTS
+
+game_draw_ground = *
+        LDAA    ground_line_byte
+        TAB
+        LDX     #SCREEN+GROUND_Y*32
+game_draw_ground_pair = *
+        STD     0,X
+        INX
+        INX
+        CPX     #SCREEN+(GROUND_Y+1)*32
+        BCS     game_draw_ground_pair
         RTS
 
 ; The digit cells always have the same footprint. Replace their five
@@ -2042,7 +2225,7 @@ game_draw_lives = *
         STAA    WORK_TEMP2
         LDAA    #$5C
         STAA    WORK_Y
-        LDAA    #$1D
+        LDAA    #$1E
         STAA    WORK_XBYTE
 game_draw_lives_loop = *
         LDX     #life_sprite
@@ -2053,41 +2236,17 @@ game_draw_lives_loop = *
         LDX     #empty_life_sprite
 game_draw_life_cell = *
         STX     WORK_SPRITE
-        LDAA    #$03
+        LDAA    #2
         STAA    WORK_WIDTH
-        LDAA    #$03
+        LDAA    #4
         STAA    WORK_HEIGHT
         JSR     game_set_draw_address
         JSR     game_draw_byte_sprite
         LDAA    WORK_XBYTE
-        DECA
-        DECA
-        DECA
-        DECA
+        SUBA    #3
         STAA    WORK_XBYTE
         DEC     WORK_TEMP2
         BNE     game_draw_lives_loop
-        RTS
-
-game_clear_rect = *
-        JSR     game_set_draw_address
-        LDAA    WORK_HEIGHT
-        STAA    WORK_TEMP
-game_clear_rect_row = *
-        LDAA    WORK_WIDTH
-        STAA    WORK_COL
-        LDAA    #BACKGROUND_BYTE
-        LDX     WORK_ADDR
-game_clear_rect_col = *
-        STAA    0,X
-        INX
-        DEC     WORK_COL
-        BNE     game_clear_rect_col
-        LDD     WORK_ADDR
-        ADDD    #$0020
-        STD     WORK_ADDR
-        DEC     WORK_TEMP
-        BNE     game_clear_rect_row
         RTS
 
 ; Player projectile update and collisions.
@@ -2105,9 +2264,9 @@ game_player_bullet_update = *
         LDAA    GAME_BULLET_ACTIVE
         BEQ     game_player_bullet_done
         LDAA    GAME_BULLET_Y
-        CMPA    #$46
+        CMPA    #SHIELD_Y
         BCS     game_player_bullet_done
-        CMPA    #$4D
+        CMPA    #SHIELD_Y+SHIELD_HEIGHT
         BCC     game_player_bullet_done
         JSR     game_prepare_bullet_plot
         LDAA    GAME_SHIELDS_ACTIVE
@@ -2128,98 +2287,141 @@ game_player_bullet_done = *
 game_bullet_hit_bonus = *
         LDAA    GAME_BONUS_ACTIVE
         BEQ     game_bullet_bonus_done
-        LDAA    GAME_BULLET_Y
-        CMPA    #$06
+        LDAB    GAME_BULLET_Y
+        CMPB    #BONUS_HEIGHT
         BCC     game_bullet_bonus_done
         LDAA    GAME_BULLET_X
-        CMPA    GAME_BONUS_X
-        BCC     game_bullet_bonus_x_high
-        RTS
-game_bullet_bonus_x_high = *
-        LDAA    GAME_BONUS_X
-        ADDA    #$02
-        CMPA    GAME_BULLET_X
-        BLS     game_bullet_bonus_done
-        CLRA
-        STAA    GAME_BONUS_ACTIVE
-        STAA    GAME_BULLET_ACTIVE
-        JSR     game_add_score_50
+        SUBA    GAME_BONUS_X
+        CMPA    #SHIP_WIDTH
+        BCC     game_bullet_bonus_done
+        LDX     #bonus_0_hit
+        LDAB    GAME_BONUS_X
+        BITB    #4
+        BEQ     game_bullet_bonus_frame
+        LDX     #bonus_1_hit
+game_bullet_bonus_frame = *
+        LDAB    GAME_BULLET_Y
+        ABX
+        LDAB    0,X
+        JSR     game_test_sprite_pixel
+        BEQ     game_bullet_bonus_done
+        CLR     GAME_BONUS_ACTIVE
+        CLR     GAME_BONUS_TICK
+        CLR     GAME_BULLET_ACTIVE
+        JMP     game_add_score_50
 game_bullet_bonus_done = *
         RTS
 
-; Find the lowest live invader under the bullet and remove it.
+; The rising tip is the only new pixel. Test the row's visible position
+; during the five-field march, then test a live sprite's actual pixel mask.
 game_bullet_hit_alien = *
-        ; Do not resolve a hit while a row region is between positions. The
-        ; next row step will use the live flag and avoids leaving a stale
-        ; sprite in either half of the moving region.
-        LDAA    FORMATION_BUSY
-        BEQ     game_bullet_alien_start
-        RTS
-game_bullet_alien_start = *
-        LDAA    #$04
-        STAA    WORK_ROW
-        LDAA    GAME_INVADER_Y
-        ADDA    #$1C
-        STAA    WORK_Y
-game_bullet_alien_row = *
-        JSR     game_select_row_pointer
         LDAA    GAME_BULLET_Y
-        CMPA    WORK_Y
-        BCS     game_bullet_alien_row_next
-        LDAA    WORK_Y
-        ADDA    #$05
-        CMPA    GAME_BULLET_Y
-        BLS     game_bullet_alien_row_next
+        CMPA    FORMATION_OLD_Y
+        BCS     game_bullet_alien_done
+        SUBA    GAME_INVADER_Y
+        BMI     game_bullet_alien_find_row
+        CMPA    #33
+        BCC     game_bullet_alien_done
+game_bullet_alien_find_row = *
+        LDAA    #ALIEN_ROWS-1
+        STAA    WORK_ROW
+game_bullet_alien_row = *
+        LDAA    WORK_ROW
+        TAB
+        LDX     #ROW_VISIBLE_Y
+        ABX
+        LDAA    GAME_BULLET_Y
+        SUBA    0,X
+        CMPA    #5
+        BCS     game_bullet_alien_test_row
+        DEC     WORK_ROW
+        BPL     game_bullet_alien_row
+game_bullet_alien_done = *
+        RTS
+game_bullet_alien_test_row = *
+        STAA    WORK_Y                 ; pixel Y relative to the sprite
         LDAA    GAME_INVADER_X
-        STAA    WORK_XBYTE
-        LDAA    GAME_BULLET_X
-        ASLA
-        ASLA
-        ADDA    #$02
-        STAA    WORK_TEMP
-        LDAA    #$0B
+        LDAB    GAME_ANIM
+        TST     FORMATION_BUSY
+        BEQ     game_bullet_alien_origin
+        LDAA    FORMATION_ROW
+        CMPA    WORK_ROW
+        BCS     game_bullet_alien_new_origin
+        LDAA    FORMATION_OLD_X
+        LDAB    FORMATION_OLD_ANIM
+        BRA     game_bullet_alien_origin
+game_bullet_alien_new_origin = *
+        LDAA    GAME_INVADER_X
+game_bullet_alien_origin = *
+        STAA    WORK_XBYTE             ; modulo-256 until a live column is found
+        STAB    WORK_TEMP2             ; visible animation frame
+        JSR     game_select_row_pointer
+        LDAA    #ALIEN_COLUMNS
         STAA    WORK_COL
 game_bullet_alien_col = *
         LDX     WORK_ROW_PTR
         LDAA    0,X
         BEQ     game_bullet_alien_col_next
-        LDAA    WORK_TEMP
-        CMPA    WORK_XBYTE
-        BCS     game_bullet_alien_col_next
-        LDAA    WORK_XBYTE
-        ADDA    #$08
-        CMPA    WORK_TEMP
-        BLS     game_bullet_alien_col_next
-        BRA     game_bullet_alien_hit
+        LDAA    GAME_BULLET_X
+        SUBA    WORK_XBYTE
+        CMPA    #SHIP_WIDTH
+        BCS     game_bullet_alien_test_pixel
 game_bullet_alien_col_next = *
-        LDX     WORK_ROW_PTR
         INX
         STX     WORK_ROW_PTR
         LDAA    WORK_XBYTE
-        ADDA    #$0A
+        ADDA    #ALIEN_PITCH
         STAA    WORK_XBYTE
         DEC     WORK_COL
         BNE     game_bullet_alien_col
         RTS
-game_bullet_alien_hit = *
+game_bullet_alien_test_pixel = *
+        LDAB    WORK_ROW
+        LDX     #alien_hit_ptrs
+        TSTB
+        BEQ     game_bullet_alien_hit_group
+        LDX     #alien_hit_ptrs+4
+        CMPB    #3
+        BCS     game_bullet_alien_hit_group
+        LDX     #alien_hit_ptrs+8
+game_bullet_alien_hit_group = *
+        LDAB    WORK_TEMP2
+        ASLB
+        ABX
+        LDX     0,X
+        LDAB    WORK_Y
+        ABX
+        LDAB    0,X
+        JSR     game_test_sprite_pixel
+        BEQ     game_bullet_alien_done
         LDX     WORK_ROW_PTR
-        CLRA
-        STAA    0,X
+        CLR     0,X
+        DEC     ALIEN_COUNT
+        TST     FORMATION_BUSY
+        BEQ     game_bullet_alien_dirty
+        LDAA    FORMATION_ROW
+        CMPA    WORK_ROW
+        BCC     game_bullet_alien_score
+game_bullet_alien_dirty = *
         LDAA    WORK_ROW
         STAA    ROW_KILLED
+game_bullet_alien_score = *
         JSR     game_add_score_for_row
-        CLRA
-        STAA    GAME_BULLET_ACTIVE
-        JSR     game_check_wave
-        RTS
-game_bullet_alien_row_next = *
-        DEC     WORK_ROW
-        BMI     game_bullet_alien_done
-        LDAA    WORK_Y
-        SUBA    #$07
-        STAA    WORK_Y
-        JMP     game_bullet_alien_row
-game_bullet_alien_done = *
+        CLR     GAME_BULLET_ACTIVE
+        TST     ALIEN_COUNT
+        BNE     game_bullet_alien_refresh_edges
+        JMP     game_check_wave
+game_bullet_alien_refresh_edges = *
+        JMP     game_refresh_live_edges
+
+; A is the pixel column and B is the eight-pixel opacity mask.
+game_test_sprite_pixel = *
+        PSHB
+        TAB
+        LDX     #sprite_hit_bits
+        ABX
+        PULB
+        ANDB    0,X
         RTS
 
 game_select_row_pointer = *
@@ -2233,14 +2435,6 @@ game_select_row_pointer = *
         RTS
 
 game_check_wave = *
-        LDX     #ALIEN_LIVE
-        LDAB    #$37
-game_check_wave_loop = *
-        LDAA    0,X
-        BNE     game_check_wave_done
-        INX
-        DECB
-        BNE     game_check_wave_loop
         JSR     game_clear_visible_formation
         JSR     game_initialize_aliens
         LDAA    #$FF
@@ -2263,7 +2457,59 @@ game_check_wave_loop = *
         STAA    FORMATION_NEW_ANIM
         LDAA    #$01
         STAA    GAME_TICK
-game_check_wave_done = *
+        RTS
+
+; Probe only the outer columns until a surviving column is found.
+game_refresh_live_edges = *
+        CLRB
+game_refresh_left = *
+        JSR     game_lowest_live_alien
+        BNE     game_refresh_left_found
+        INCB
+        BRA     game_refresh_left
+game_refresh_left_found = *
+        JSR     game_alien_column_offset
+        STAA    ALIEN_LEFT
+        LDAB    #ALIEN_COLUMNS-1
+game_refresh_right = *
+        JSR     game_lowest_live_alien
+        BNE     game_refresh_right_found
+        DECB
+        BRA     game_refresh_right
+game_refresh_right_found = *
+        JSR     game_alien_column_offset
+        STAA    ALIEN_RIGHT
+        RTS
+
+; B is a logical column. Return the bottom live sprite's exclusive Y
+; offset in A, or zero when the column is empty. Preserve B.
+game_lowest_live_alien = *
+        LDX     #ALIEN_LIVE
+        ABX
+        LDAA    #33
+        TST     44,X
+        BNE     game_lowest_live_done
+        LDAA    #26
+        TST     33,X
+        BNE     game_lowest_live_done
+        LDAA    #19
+        TST     22,X
+        BNE     game_lowest_live_done
+        LDAA    #12
+        TST     11,X
+        BNE     game_lowest_live_done
+        LDAA    #5
+        TST     0,X
+        BNE     game_lowest_live_done
+        CLRA
+game_lowest_live_done = *
+        TSTA
+        RTS
+
+game_alien_column_offset = *
+        LDX     #alien_column_offsets
+        ABX
+        LDAA    0,X
         RTS
 
 game_add_score_for_row = *
@@ -2336,24 +2582,25 @@ game_alien_shot_spawn = *
 game_alien_shot_mod = *
         SUBA    #$0B
 game_alien_shot_column = *
-        ; Convert the selected ten-pixel formation column to the byte
-        ; coordinate used by the one-pixel-wide alien projectile.
-        STAA    WORK_TEMP
-        ASLA
-        STAA    WORK_TEMP2             ; column * 2
-        LDAA    WORK_TEMP
-        ASLA
-        ASLA
-        ASLA                            ; column * 8
-        ADDA    WORK_TEMP2             ; column * 10
+        ; Advance to a live column before interpreting the wrapped origin.
+        TAB
+game_alien_shot_live_column = *
+        JSR     game_lowest_live_alien
+        BNE     game_alien_shot_live_found
+        INCB
+        CMPB    #ALIEN_COLUMNS
+        BCS     game_alien_shot_live_column
+        CLRB
+        BRA     game_alien_shot_live_column
+game_alien_shot_live_found = *
+        ADDA    GAME_INVADER_Y
+        STAA    GAME_ALIEN_SHOT_Y
+        JSR     game_alien_column_offset
         ADDA    GAME_INVADER_X
-        ADDA    #$04                    ; center of the alien
+        ADDA    #4
         LSRA
         LSRA
         STAA    GAME_ALIEN_SHOT_X
-        LDAA    GAME_INVADER_Y
-        ADDA    #$1E
-        STAA    GAME_ALIEN_SHOT_Y
         CLRA
         STAA    GAME_ALIEN_SHOT_TICK
         LDAA    #$01
@@ -2369,9 +2616,10 @@ game_alien_shot_move = *
         STAA    GAME_ALIEN_SHOT_TICK
         INC     GAME_ALIEN_SHOT_Y
         LDAA    GAME_ALIEN_SHOT_Y
-        CMPA    #$46
+        ADDA    #SHOT_HEIGHT-1         ; check the leading, bottom pixel
+        CMPA    #SHIELD_Y
         BCS     game_alien_shot_player_check
-        CMPA    #$4D
+        CMPA    #SHIELD_Y+SHIELD_HEIGHT
         BCC     game_alien_shot_player_check
         LDAA    GAME_SHIELDS_ACTIVE
         BEQ     game_alien_shot_player_check
@@ -2385,22 +2633,21 @@ game_alien_shot_move = *
         RTS
 game_alien_shot_player_check = *
         LDAA    GAME_ALIEN_SHOT_Y
-        CMPA    #$52
+        ADDA    #SHOT_HEIGHT-1
+        CMPA    #PLAYER_Y
         BCS     game_alien_shot_bottom_check
-        LDAA    GAME_ALIEN_SHOT_X
-        CMPA    GAME_PLAYER_X
-        BCC     game_alien_shot_x_high
-        BRA     game_alien_shot_bottom_check
-game_alien_shot_x_high = *
-        LDAA    GAME_PLAYER_X
-        ADDA    #$03
-        CMPA    GAME_ALIEN_SHOT_X
-        BLS     game_alien_shot_bottom_check
+        CMPA    #PLAYER_Y+PLAYER_HEIGHT
+        BCC     game_alien_shot_bottom_check
+        JSR     game_prepare_alien_shot_plot
+        LDAA    PLOT_X
+        SUBA    GAME_PLAYER_X
+        CMPA    #SHIP_WIDTH
+        BCC     game_alien_shot_bottom_check
         JSR     game_lose_life
         RTS
 game_alien_shot_bottom_check = *
         LDAA    GAME_ALIEN_SHOT_Y
-        CMPA    #$5E
+        CMPA    #GROUND_Y-SHOT_HEIGHT+1
         BCS     game_alien_shot_done
         CLRA
         STAA    GAME_ALIEN_SHOT_ACTIVE
@@ -2411,17 +2658,18 @@ game_prepare_alien_shot_plot = *
         LDAA    GAME_ALIEN_SHOT_X
         ASLA
         ASLA
-        ADDA    #$02
-        STAA    PLOT_X
-        LDAA    GAME_ALIEN_SHOT_Y
-        STAA    PLOT_Y
+        INCA                           ; frame A ends in pixel lane 1
+        LDAB    GAME_ALIEN_SHOT_Y
+        BITB    #1
+        BEQ     game_shot_plot_lane
+        INCA                           ; frame B ends in pixel lane 2
+game_shot_plot_lane = *
+        ADDB    #SHOT_HEIGHT-1
+        STD     PLOT_X
         RTS
 
 game_prepare_bullet_plot = *
         LDAA    GAME_BULLET_X
-        ASLA
-        ASLA
-        ADDA    #$02
         STAA    PLOT_X
         LDAA    GAME_BULLET_Y
         STAA    PLOT_Y
@@ -2487,8 +2735,8 @@ game_plot_black = *
         JSR     game_plot_pixel
         RTS
 
-; Return the two-bit CG3 color at PLOT_X/PLOT_Y.
-; A moving shot can overlap its own previous three-byte footprint. Test
+; Return a nonzero value for a lit pixel at PLOT_X/PLOT_Y.
+; A moving shot can overlap its own previous five-byte footprint. Test
 ; the saved terrain there so only shield pixels can register a shield hit.
 game_get_shield_pixel = *
         LDAA    PLOT_X
@@ -2496,11 +2744,14 @@ game_get_shield_pixel = *
         LSRA
         TST     DRAW_BULLET_ACTIVE
         BEQ     game_get_shield_check_shot
-        CMPA    DRAW_BULLET_X
+        LDAB    DRAW_BULLET_X
+        LSRB
+        LSRB
+        CBA
         BNE     game_get_shield_check_shot
         LDAB    PLOT_Y
         SUBB    DRAW_BULLET_Y
-        CMPB    #3
+        CMPB    #SHOT_HEIGHT
         BCC     game_get_shield_check_shot
         LDX     #BULLET_BASE
         BRA     game_get_shield_saved
@@ -2511,15 +2762,17 @@ game_get_shield_check_shot = *
         BNE     game_get_pixel
         LDAB    PLOT_Y
         SUBB    DRAW_SHOT_Y
-        CMPB    #3
+        CMPB    #SHOT_HEIGHT
         BCC     game_get_pixel
         LDX     #SHOT_BASE
 game_get_shield_saved = *
         ABX
         LDAA    0,X
-        LSRA
-        LSRA
-        BRA     game_get_pixel_mask
+        LDAB    PLOT_X
+        ANDB    #3
+        EORB    #3
+        ASLB
+        BRA     game_get_pixel_shift
 
 game_get_pixel = *
         LDAA    PLOT_X
@@ -2606,67 +2859,52 @@ game_plot_pixel = *
 ; Formation movement, descent, shield removal, and player collision.
 game_invader_update = *
         INC     GAME_INVADER_TICK
-        LDAA    GAME_INVADER_TICK
-        CMPA    #$10
-        BCS     game_invader_done
-        CLRA
-        STAA    GAME_INVADER_TICK
-        LDAA    GAME_INVADER_DIR
+        LDAA    ALIEN_COUNT
+        CMPA    #MARCH_MIN
+        BCC     game_invader_check_tick
+        LDAA    #MARCH_MIN
+game_invader_check_tick = *
+        CMPA    GAME_INVADER_TICK
+        BHI     game_invader_done
+        TST     FORMATION_BUSY
+        BNE     game_invader_done
+        TST     ROW_KILLED
+        BPL     game_invader_done
+        CLR     GAME_INVADER_TICK
+        LDAA    GAME_INVADER_X
+        STAA    FORMATION_OLD_X
+        LDAB    GAME_INVADER_Y
+        STAB    FORMATION_OLD_Y
+        TST     GAME_INVADER_DIR
         BEQ     game_invader_left
-        LDAA    GAME_INVADER_X
-        CMPA    #$14
-        BCC     game_invader_right_edge
-        STAA    FORMATION_OLD_X
-        LDAA    GAME_INVADER_Y
-        STAA    FORMATION_OLD_Y
-        LDAA    GAME_INVADER_X
-        INCA
-        STAA    GAME_INVADER_X
-        JSR     game_begin_formation_update
-        RTS
-game_invader_right_edge = *
-        LDAA    GAME_INVADER_X
-        STAA    FORMATION_OLD_X
-        LDAA    GAME_INVADER_Y
-        STAA    FORMATION_OLD_Y
-        CLRA
-        STAA    GAME_INVADER_DIR
-        JSR     game_begin_formation_update
-        JSR     game_invader_descend
-        RTS
+        ADDA    ALIEN_RIGHT
+        CMPA    #SHIP_MAX_X
+        BCC     game_invader_edge
+        INC     GAME_INVADER_X
+        BRA     game_begin_formation_update
 game_invader_left = *
-        LDAA    GAME_INVADER_X
-        CMPA    #$08
-        BLS     game_invader_left_edge
-        STAA    FORMATION_OLD_X
-        LDAA    GAME_INVADER_Y
-        STAA    FORMATION_OLD_Y
-        LDAA    GAME_INVADER_X
-        DECA
-        STAA    GAME_INVADER_X
-        JSR     game_begin_formation_update
-        RTS
-game_invader_left_edge = *
-        LDAA    GAME_INVADER_X
-        STAA    FORMATION_OLD_X
-        LDAA    GAME_INVADER_Y
-        STAA    FORMATION_OLD_Y
-        LDAA    #$01
+        ADDA    ALIEN_LEFT
+        BEQ     game_invader_edge
+        DEC     GAME_INVADER_X
+        BRA     game_begin_formation_update
+game_invader_edge = *
+        LDAA    GAME_INVADER_DIR
+        EORA    #1
         STAA    GAME_INVADER_DIR
         JSR     game_begin_formation_update
-        JSR     game_invader_descend
+        JMP     game_invader_descend
 game_invader_done = *
         RTS
 
 game_begin_formation_update = *
-        LDAA    #$FF
-        STAA    ROW_KILLED
         LDAA    GAME_ANIM
         STAA    FORMATION_OLD_ANIM
+        EORA    #1
+        STAA    GAME_ANIM
         STAA    FORMATION_NEW_ANIM
-        LDAA    #$01
+        LDAA    #1
         STAA    FORMATION_BUSY
-        LDAA    #$04
+        LDAA    #ALIEN_ROWS-1
         STAA    FORMATION_ROW
         RTS
 
@@ -2675,16 +2913,7 @@ game_begin_formation_animation = *
         STAA    FORMATION_OLD_X
         LDAA    GAME_INVADER_Y
         STAA    FORMATION_OLD_Y
-        LDAA    GAME_ANIM
-        STAA    FORMATION_OLD_ANIM
-        EORA    #$01
-        STAA    GAME_ANIM
-        STAA    FORMATION_NEW_ANIM
-        LDAA    #$01
-        STAA    FORMATION_BUSY
-        LDAA    #$04
-        STAA    FORMATION_ROW
-        RTS
+        BRA     game_begin_formation_update
 
 game_invader_descend = *
         LDAA    GAME_INVADER_Y
@@ -2700,11 +2929,33 @@ game_invader_descend = *
         STAA    SHIELD_CLEAR
 game_invader_player_level = *
         LDAA    GAME_INVADER_Y
-        CMPA    #$38
-        BCS     game_invader_descend_done
-        JSR     game_lose_life
+        CMPA    #63                    ; the next descent would cross the ground
+        BCC     game_invader_invasion
+        ADDA    #28+5                  ; bottom-row exclusive end
+        CMPA    #PLAYER_Y
+        BLS     game_invader_descend_done
+        LDX     #ALIEN_LIVE+44
+        LDAA    GAME_INVADER_X
+        LDAB    #ALIEN_COLUMNS
+game_invader_player_col = *
+        ; For a live column, the pixel origin is in screen range after adding its pitch.
+        TST     0,X
+        BEQ     game_invader_player_next
+        SUBA    GAME_PLAYER_X
+        ADDA    #SHIP_WIDTH-1
+        CMPA    #2*SHIP_WIDTH-1
+        BCS     game_invader_invasion
+        SUBA    #SHIP_WIDTH-1
+        ADDA    GAME_PLAYER_X
+game_invader_player_next = *
+        ADDA    #ALIEN_PITCH
+        INX
+        DECB
+        BNE     game_invader_player_col
 game_invader_descend_done = *
         RTS
+game_invader_invasion = *
+        JMP     game_lose_life
 
 game_lose_life = *
         LDAA    GAME_LIVES
@@ -2720,7 +2971,7 @@ game_lose_life = *
         STAA    FORMATION_ROW
         STAA    GAME_BULLET_ACTIVE
         STAA    GAME_ALIEN_SHOT_ACTIVE
-        LDAA    #$0F
+        LDAA    #PLAYER_START_X
         STAA    GAME_PLAYER_X
         RTS
 
@@ -2935,12 +3186,12 @@ game_bonus_update = *
         BEQ     game_bonus_wait
         INC     GAME_BONUS_TICK
         LDAA    GAME_BONUS_TICK
-        BITA    #$01
+        BITA    #BONUS_STEP-1
         BNE     game_bonus_done
         LDAA    GAME_BONUS_DIR
         BEQ     game_bonus_left
         LDAA    GAME_BONUS_X
-        CMPA    #$1E
+        CMPA    #SHIP_MAX_X
         BCC     game_bonus_remove
         INCA
         STAA    GAME_BONUS_X
@@ -2952,8 +3203,8 @@ game_bonus_left = *
         STAA    GAME_BONUS_X
         RTS
 game_bonus_remove = *
-        CLRA
-        STAA    GAME_BONUS_ACTIVE
+        CLR     GAME_BONUS_TICK
+        CLR     GAME_BONUS_ACTIVE
 game_bonus_done = *
         RTS
 game_bonus_wait = *
@@ -2965,7 +3216,7 @@ game_bonus_wait = *
         LDAA    GAME_RNG
         BITA    #$01
         BEQ     game_bonus_start_right
-        LDAA    #$1E
+        LDAA    #SHIP_MAX_X
         STAA    GAME_BONUS_X
         CLRA
         STAA    GAME_BONUS_DIR
@@ -2985,6 +3236,8 @@ game_bonus_start = *
 ; An alien row's vertical offsets and live-array row pointers.
 formation_row_offsets = *
         DB      $00,$07,$0E,$15,$1C
+alien_column_offsets = *
+        DB      0,10,20,30,40,50,60,70,80,90,100
 alien_row_ptrs = *
         DW      ALIEN_LIVE,ALIEN_LIVE+11,ALIEN_LIVE+22
         DW      ALIEN_LIVE+33,ALIEN_LIVE+44
@@ -3000,93 +3253,23 @@ alien_sprite_ptrs = *
         DW      alien_mid_1_p0,alien_mid_1_p1,alien_mid_1_p2,alien_mid_1_p3
         DW      alien_bottom_0_p0,alien_bottom_0_p1,alien_bottom_0_p2,alien_bottom_0_p3
         DW      alien_bottom_1_p0,alien_bottom_1_p1,alien_bottom_1_p2,alien_bottom_1_p3
-alien_top_0_p0 = *
-        DB      $AA,$BE,$AF,$FA,$BF,$FE,$FF,$FF
-alien_top_0_p1 = *
-        DB      $00,$AF,$AA,$01,$FE,$AA,$05,$FF,$AA,$15,$FF,$EA
-alien_top_0_p2 = *
-        DB      $00,$AB,$EA,$00,$FF,$AA,$01,$FF,$EA,$05,$FF,$FA
-alien_top_0_p3 = *
-        DB      $00,$AA,$FA,$00,$BF,$EA,$00,$FF,$FA,$01,$FF,$FE
-alien_top_1_p0 = *
-        DB      $AA,$BA,$AF,$FA,$BF,$FE,$FF,$FF
-alien_top_1_p1 = *
-        DB      $00,$AE,$AA,$01,$FE,$AA,$05,$FF,$AA,$15,$FF,$EA
-alien_top_1_p2 = *
-        DB      $00,$AB,$AA,$00,$FF,$AA,$01,$FF,$EA,$05,$FF,$FA
-alien_top_1_p3 = *
-        DB      $00,$AA,$EA,$00,$BF,$EA,$00,$FF,$FA,$01,$FF,$FE
-alien_mid_0_p0 = *
-        DB      $0A,$A0,$80,$02,$00,$00,$22,$88,$82,$82
-alien_mid_0_p1 = *
-        DB      $28,$A8,$2A,$0A,$00,$AA,$2A,$00,$2A,$22,$A2,$2A,$0A,$A0,$AA
-alien_mid_0_p2 = *
-        DB      $0A,$AA,$0A,$02,$00,$2A,$0A,$00,$0A,$08,$28,$8A,$02,$28,$2A
-alien_mid_0_p3 = *
-        DB      $02,$2A,$82,$00,$00,$0A,$02,$00,$02,$02,$8A,$22,$00,$0A,$0A
-alien_mid_1_p0 = *
-        DB      $0A,$A0,$00,$00,$20,$08,$00,$00,$82,$82
-alien_mid_1_p1 = *
-        DB      $28,$A8,$2A,$2A,$00,$2A,$22,$02,$2A,$2A,$00,$2A,$0A,$A0,$AA
-alien_mid_1_p2 = *
-        DB      $0A,$AA,$0A,$0A,$00,$0A,$08,$00,$8A,$0A,$00,$0A,$02,$28,$2A
-alien_mid_1_p3 = *
-        DB      $02,$2A,$82,$02,$00,$02,$02,$80,$22,$02,$00,$02,$00,$0A,$0A
-alien_bottom_0_p0 = *
-        DB      $A5,$A5,$55,$55,$66,$99,$95,$56,$9A,$A6
-alien_bottom_0_p1 = *
-        DB      $03,$69,$6A,$3F,$55,$6A,$33,$A6,$6A,$0F,$55,$AA,$0C,$A9,$AA
-alien_bottom_0_p2 = *
-        DB      $00,$5A,$5A,$0F,$55,$5A,$0C,$69,$9A,$03,$55,$6A,$03,$AA,$6A
-alien_bottom_0_p3 = *
-        DB      $00,$96,$96,$03,$55,$56,$03,$9A,$66,$00,$55,$5A,$00,$6A,$9A
-alien_bottom_1_p0 = *
-        DB      $96,$96,$55,$55,$65,$59,$55,$55,$9A,$A6
-alien_bottom_1_p1 = *
-        DB      $0F,$A5,$AA,$3F,$55,$6A,$33,$56,$6A,$3F,$55,$6A,$0C,$A9,$AA
-alien_bottom_1_p2 = *
-        DB      $03,$69,$6A,$0F,$55,$5A,$0C,$55,$9A,$0F,$55,$5A,$03,$AA,$6A
-alien_bottom_1_p3 = *
-        DB      $00,$5A,$5A,$03,$55,$56,$03,$95,$66,$03,$55,$56,$00,$6A,$9A
-
-shield_sprite = *
-        DB      $55,$55,$55,$55,$55,$55,$55,$55,$55,$55,$55,$55,$55,$AA,$55,$55,$AA,$55,$55,$AA,$55
-player_sprite = *
-        DB      $BA,$FF,$BA,$AA,$FF,$AA,$BA,$FF,$BA,$FF,$FF,$FF,$FF,$FF,$FF
-bonus_sprite = *
-        DB      $55,$55,$66,$66,$99,$99
-player_bullet_sprite = *
-        DB      $55,$55,$55
-alien_shot_sprite = *
-        DB      $FF,$EE,$FF
-life_sprite = *
-        DB      $9A,$55,$9A,$55,$55,$55,$55,$55,$55
-empty_life_sprite = *
-        DB      $AA,$AA,$AA,$AA,$AA,$AA,$AA,$AA,$AA
-
+alien_hit_ptrs = *
+        DW      alien_top_0_hit,alien_top_1_hit
+        DW      alien_mid_0_hit,alien_mid_1_hit
+        DW      alien_bottom_0_hit,alien_bottom_1_hit
+sprite_hit_bits = *
+        DB      $80,$40,$20,$10,$08,$04,$02,$01
+player_sprite_ptrs = *
+        DW      player_p0,player_p1,player_p2,player_p3
+bullet_sprite_ptrs = *
+        DW      player_bullet_p0,player_bullet_p1,player_bullet_p2,player_bullet_p3
+bonus_sprite_ptrs = *
+        DW      bonus_0_p0,bonus_0_p1,bonus_0_p2,bonus_0_p3
+        DW      bonus_1_p0,bonus_1_p1,bonus_1_p2,bonus_1_p3
 digit_ptrs = *
         DW      digit_0,digit_1,digit_2,digit_3,digit_4
         DW      digit_5,digit_6,digit_7,digit_8,digit_9
-digit_0 = *
-        DB      $55,$69,$69,$69,$55
-digit_1 = *
-        DB      $9A,$5A,$9A,$9A,$56
-digit_2 = *
-        DB      $55,$A9,$55,$6A,$55
-digit_3 = *
-        DB      $55,$A9,$95,$A9,$55
-digit_4 = *
-        DB      $69,$69,$55,$A9,$A9
-digit_5 = *
-        DB      $55,$6A,$55,$A9,$55
-digit_6 = *
-        DB      $55,$6A,$55,$69,$55
-digit_7 = *
-        DB      $55,$A9,$A6,$9A,$9A
-digit_8 = *
-        DB      $55,$69,$55,$69,$55
-digit_9 = *
-        DB      $55,$69,$55,$A9,$55
+        INCLUDE sprites-8x8.inc
 
 ; Five-row, four-column font used only by the game-over overlay.
 font_G = *

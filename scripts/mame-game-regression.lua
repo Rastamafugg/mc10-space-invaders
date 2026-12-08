@@ -39,6 +39,8 @@ local GAME_INVADER_X = 0x00F0
 local GAME_INVADER_Y = 0x00F1
 local GAME_INVADER_DIR = 0x00F2
 local GAME_INVADER_TICK = 0x00F3
+local GAME_ANIM = 0x00F4
+local GAME_BONUS_X = 0x00F5
 local GAME_BONUS_ACTIVE = 0x00F6
 local GAME_SHIELDS_ACTIVE = 0x00FB
 local GAME_CAL_MODE = 0x4C70
@@ -48,6 +50,14 @@ local ALIEN_LIVE = 0x4C00
 local WORK_TEMP = 0x4C49
 local FORMATION_BUSY = 0x4C53
 
+local BEAM_TRANSITION = 0x4CA0
+local DRAW_PLAYER_X = 0x4C5B
+local DRAW_BONUS_X = 0x4C63
+local ALIEN_COUNT = 0x4CB6
+local ALIEN_LEFT = 0x4CB7
+local ALIEN_RIGHT = 0x4CB8
+local PLAYER_START_X = 60
+
 local EXEC_MIN_FRAME = 2400
 local EXEC_TIMEOUT_FRAME = 9000
 local GAME_TIMEOUT_FRAMES = 600
@@ -55,12 +65,10 @@ local GAME_OVER_STABLE_FRAMES = 120
 local ACTIVE_WIDTH = 256
 local ACTIVE_HEIGHT = 192
 local ACTIVE_PIXELS = ACTIVE_WIDTH * ACTIVE_HEIGHT
-local SHIELD_LEFT = 2 * 16
+local SHIELD_LEFT = 2 * 8
 local SHIELD_TOP = 2 * 70
-local SHIELD_RIGHT = 2 * 28
+local SHIELD_RIGHT = 2 * 24
 local SHIELD_BOTTOM = 2 * 77
-local ALL_SHIELDS_TOP = 2 * 68
-local ALL_SHIELDS_BOTTOM = 2 * 80
 
 assert(cassette, "MC-10 cassette device not found")
 assert(screen, "MC-10 screen device not found")
@@ -85,19 +93,26 @@ end
 local phase = "waiting for initial game screen"
 local phase_deadline = GAME_TIMEOUT_FRAMES
 local initial_player_x = nil
-local left_player_x = nil
-local right_player_x = nil
 local live_aliens_at_start = 55
-local shield_yellow_before = nil
+local shield_lit_before = nil
 local shields_before_descent = nil
 local player_lives_before = nil
 local formation_collision_lives_before = nil
 local game_over_frame = nil
-local movement_stable_x = nil
-local movement_stable_frame = nil
+local game_over_until = nil
+local march_steps = {}
+local ufo_steps = {}
+local saved_live
+local edge_phase
+local edge_steps = {}
 
-local function post_game_key(code, description, next_phase)
-    keyboard:post_coded(code)
+local ports = machine.ioport.ports
+local left_key = assert(ports[":pb1"]:field(0x01)) -- A (PA0)
+local right_key = assert(ports[":pb4"].fields["D     GOSUB"])
+local space_key = assert(ports[":pb7"].fields["SPACE"])
+
+local function press_space(description, next_phase)
+    space_key:set_value(1)
     phase = next_phase
     phase_deadline = frame + GAME_TIMEOUT_FRAMES
     print(string.format("MC-10 keyboard: %s at frame %d", description, frame))
@@ -119,6 +134,128 @@ end
 
 local function write_byte(address, value)
     program_space:write_u8(address, value)
+end
+
+-- Sample writes in game-field time to detect skipped steps independently
+-- of the phase between MAME's frame callback and the game's render loop.
+local function field_delta(newer, older)
+    return (newer - older) & 0xFF
+end
+
+local movement_cases = {
+    {label = "press and hold A",                      a = 1, d = 0, dx = -1, fields = 3},
+    {label = "release A",                             a = 0, d = 0, dx =  0, fields = 2},
+    {label = "press A and D together from neutral",    a = 1, d = 1, dx =  0, fields = 2},
+    {label = "release D with A held",                 a = 1, d = 0, dx = -1, fields = 2},
+    {label = "press D with A held",                   a = 1, d = 1, dx =  1, fields = 3},
+    {label = "release newer D with A held",           a = 1, d = 0, dx = -1, fields = 2},
+    {label = "switch to D only",                      a = 0, d = 1, dx =  1, fields = 3},
+    {label = "press A with D held",                   a = 1, d = 1, dx = -1, fields = 3},
+    {label = "release newer A with D held",           a = 0, d = 1, dx =  1, fields = 2},
+    {label = "press A again with D held",             a = 1, d = 1, dx = -1, fields = 2},
+    {label = "release both keys",                     a = 0, d = 0, dx =  0, fields = 2},
+}
+local movement_index, movement_fields, previous_player_x
+local waiting_for_matrix_latch
+
+local function set_movement_case()
+    local case = movement_cases[movement_index]
+    left_key:set_value(case.a)
+    right_key:set_value(case.d)
+    movement_fields = 0
+    waiting_for_matrix_latch = true
+end
+
+-- The game increments GAME_FRAME after each input scan and simulation step.
+-- MAME latches input ports once per video frame. Test the game's response
+-- on the first game field that sees the new matrix state.
+game_player_tap = program_space:install_write_tap(GAME_FRAME, GAME_FRAME,
+    "player_field_input", function()
+        if phase ~= "checking matrix movement" then return end
+        local case = movement_cases[movement_index]
+        local a = (ports[":pb1"]:read() & 0x01) ~ 0x01
+        local d = (ports[":pb4"]:read() & 0x01) ~ 0x01
+        local latched = a == case.a and d == case.d
+        local expected_dx = case.dx
+        if not latched then
+            local previous = movement_cases[movement_index - 1]
+            if not waiting_for_matrix_latch or a ~= (previous and previous.a or 0)
+                or d ~= (previous and previous.d or 0) then
+                fail("MAME matrix did not latch both inputs for " .. case.label)
+            end
+            expected_dx = previous and previous.dx or 0
+        end
+        waiting_for_matrix_latch = false
+        local x = read_byte(GAME_PLAYER_X)
+        if x - previous_player_x ~= expected_dx then
+            fail(string.format("%s, field %d: expected X=%d, got %d",
+                case.label, movement_fields + 1, previous_player_x + expected_dx, x))
+        end
+        if read_byte(DRAW_PLAYER_X) ~= previous_player_x then
+            fail("player display did not render the preceding field's position")
+        end
+        previous_player_x = x
+        if not latched then return end
+        movement_fields = movement_fields + 1
+        if movement_fields < case.fields then return end
+        print("MC-10 game matrix input: PASS " .. case.label)
+        movement_index = movement_index + 1
+        if movement_cases[movement_index] then
+            set_movement_case()
+        else
+            left_key:clear_value()
+            right_key:clear_value()
+            print("MC-10 game player pixel cadence: PASS 1 pixel per field left and right")
+            phase = "waiting for collision alignment"
+            phase_deadline = frame + GAME_TIMEOUT_FRAMES
+        end
+    end)
+
+game_march_tap = program_space:install_write_tap(FORMATION_BUSY, FORMATION_BUSY,
+    "march_pixel_steps", function(_, data)
+        if data ~= 1 or not initial_player_x then return end
+        if read_byte(FORMATION_BUSY) ~= 0 then fail("march started before its previous rows finished") end
+        local steps = edge_phase and edge_steps or march_steps
+        steps[#steps + 1] = {
+            field = read_byte(GAME_FRAME), count = read_byte(ALIEN_COUNT),
+            x = read_byte(GAME_INVADER_X), anim = read_byte(GAME_ANIM),
+            dir = read_byte(GAME_INVADER_DIR), y = read_byte(GAME_INVADER_Y),
+        }
+    end)
+
+game_ufo_tap = program_space:install_write_tap(DRAW_BONUS_X, DRAW_BONUS_X,
+    "ufo_pixel_steps", function(_, data)
+        if data == read_byte(DRAW_BONUS_X) then return end
+        if initial_player_x and not edge_phase and read_byte(GAME_BONUS_ACTIVE) == 1 then
+            ufo_steps[#ufo_steps + 1] = {x = data, field = read_byte(GAME_FRAME)}
+        end
+    end)
+
+local function verify_cadences()
+    local full, after_kill
+    for index = 2, #march_steps do
+        local previous, step = march_steps[index - 1], march_steps[index]
+        local interval = field_delta(step.field, previous.field)
+        assert(step.x - previous.x == 1 and step.anim ~= previous.anim,
+            "opening march did not translate one pixel and alternate its animation")
+        if previous.count == 55 and step.count == 55 then full = interval end
+        if step.count == 54 then after_kill = interval end
+    end
+    if not full or not after_kill or #ufo_steps < 5
+        or read_byte(DRAW_BONUS_X) ~= read_byte(GAME_BONUS_X) then return false end
+    assert(full == 55 and after_kill == 54, "expected swarm intervals of 55 then 54 fields")
+    print(string.format("MC-10 game swarm cadence: PASS fields=%d->%d aliens=55->54", full, after_kill))
+    local direction = ufo_steps[2].x - ufo_steps[1].x
+    assert(math.abs(direction) == 1, "UFO did not move one pixel")
+    for index = 2, #ufo_steps do
+        local previous, step = ufo_steps[index - 1], ufo_steps[index]
+        assert(step.x - previous.x == direction and field_delta(step.field, previous.field) == 4,
+            "UFO did not move one pixel every four fields")
+    end
+    local error_message = screen:snapshot("mame-game-ufo.png")
+    if error_message then fail("UFO snapshot failed: " .. tostring(error_message)) end
+    print(string.format("MC-10 game UFO cadence: PASS %d steps, 1 pixel per 4 fields", #ufo_steps))
+    return true
 end
 
 local function trace_state(label)
@@ -286,8 +423,11 @@ local function game_state_ready()
     if state.lives ~= 3 then
         return nil, string.format("initial lives expected 3, got %d", state.lives)
     end
-    if state.player_x ~= 0x0F then
-        return nil, string.format("initial player X expected 0F, got %02X", state.player_x)
+    if state.player_x ~= PLAYER_START_X then
+        return nil, string.format("initial player X expected 60, got %d", state.player_x)
+    end
+    if read_byte(ALIEN_COUNT) ~= 55 then
+        return nil, "initial alien count is not 55"
     end
     if state.invader_x < 0x08 or state.invader_x > 0x20 or state.invader_y ~= 0x04 then
         return nil, string.format(
@@ -324,24 +464,19 @@ local function score_is_nonzero()
         or read_byte(GAME_SCORE_3) ~= 0
 end
 
-local function shield_yellow_count(metrics)
-    return count_region(
-        metrics,
-        "yellow",
-        SHIELD_LEFT,
-        SHIELD_TOP,
-        SHIELD_RIGHT,
-        SHIELD_BOTTOM)
+local function shield_lit_count(metrics, left, right)
+    return count_region(metrics, "yellow", left, SHIELD_TOP, right, SHIELD_BOTTOM)
+        + count_region(metrics, "green", left, SHIELD_TOP, right, SHIELD_BOTTOM)
 end
 
-local function all_shield_yellow_count(metrics)
-    return count_region(
-        metrics,
-        "yellow",
-        0,
-        ALL_SHIELDS_TOP,
-        ACTIVE_WIDTH,
-        ALL_SHIELDS_BOTTOM)
+local function all_shield_lit_count(metrics)
+    return shield_lit_count(metrics, 0, ACTIVE_WIDTH)
+end
+
+local function player_lit_count(metrics)
+    return count_region(metrics, "green", 0, 2 * 82, ACTIVE_WIDTH, 2 * 87)
+        + count_region(metrics, "yellow", 0, 2 * 82, ACTIVE_WIDTH, 2 * 87)
+        + count_region(metrics, "red", 0, 2 * 82, ACTIVE_WIDTH, 2 * 87)
 end
 
 local function verify_initial_screen()
@@ -372,10 +507,11 @@ local function verify_initial_screen()
     -- Source coordinates are doubled in the 256x192 MAME capture. The five
     -- formation rows start at logical Y=4 and are seven logical pixels apart.
     local expected = { "red", "green", "green", "yellow", "yellow" }
+    local secondary = { "yellow", "yellow", "yellow", "red", "red" }
     local rows = {}
     for index = 1, 5 do
         local top = 2 * (4 + (index - 1) * 7)
-        rows[index] = count_region(metrics, expected[index], 0, top, ACTIVE_WIDTH, top + 14)
+        rows[index] = count_region(metrics, expected[index], 0, top, ACTIVE_WIDTH, top + 10)
         if rows[index] < 40 then
             return nil, string.format(
                 "formation row %d lacks %s pixels: %d",
@@ -383,16 +519,23 @@ local function verify_initial_screen()
                 expected[index],
                 rows[index])
         end
+        if count_region(metrics, secondary[index], 0, top, ACTIVE_WIDTH, top + 10) < 40 then
+            return nil, string.format("formation row %d lacks %s pixels", index, secondary[index])
+        end
     end
 
-    local shields = count_region(metrics, "yellow", 0, 2 * 68, ACTIVE_WIDTH, 2 * 80)
-    if shields < 80 then
-        return nil, string.format("shield structures are missing: %d yellow pixels", shields)
+    local shields = all_shield_lit_count(metrics)
+    if shields ~= 4 * 90 * 4 then
+        return nil, string.format("expected 360 lit logical shield pixels, got %d", shields // 4)
     end
 
-    local player = count_region(metrics, "red", 0, 2 * 80, ACTIVE_WIDTH, 2 * 89)
-    if player < 30 then
-        return nil, string.format("player ship is missing: %d red pixels", player)
+    local player = player_lit_count(metrics)
+    if player ~= 24 * 4 then
+        return nil, string.format("expected 24 lit logical player pixels, got %d", player // 4)
+    end
+    local ground = count_region(metrics, "green", 0, 2 * 88, ACTIVE_WIDTH, 2 * 89)
+    if ground ~= ACTIVE_WIDTH * 2 then
+        return nil, string.format("ground line is incomplete: %d green pixels", ground)
     end
 
     local score = count_region(metrics, "yellow", 0, 2 * 89, 2 * 40, ACTIVE_HEIGHT)
@@ -426,6 +569,84 @@ local function verify_initial_screen()
     return true
 end
 
+local function seed_laser(x, y)
+    write_byte(GAME_BULLET_X, x)
+    write_byte(GAME_BULLET_Y, y)
+    write_byte(GAME_BULLET_ACTIVE, 1)
+end
+
+local function verify_swarm_edges()
+    local x = read_byte(GAME_INVADER_X)
+    local y = read_byte(GAME_INVADER_Y)
+    local dir = read_byte(GAME_INVADER_DIR)
+    local busy = read_byte(FORMATION_BUSY) ~= 0
+    if edge_phase == "full left" and x == 0 and not busy then
+        assert(dir == 0 and y == 4, "full formation reversed before reaching x=0")
+        write_byte(GAME_INVADER_TICK, read_byte(ALIEN_COUNT) - 1)
+        edge_phase = "full left reversal"
+    elseif edge_phase == "full left reversal" and dir == 1 and not busy then
+        assert(x == 0 and y == 11, "full formation did not descend at x=0")
+        for offset = 0, 54 do write_byte(ALIEN_LIVE + offset, 0) end
+        for _, offset in ipairs({44, 45, 53, 54}) do write_byte(ALIEN_LIVE + offset, 1) end
+        write_byte(ALIEN_COUNT, 4)
+        write_byte(GAME_INVADER_TICK, 0)
+        seed_laser(3, y + 31)
+        edge_phase = "kill left"
+    elseif edge_phase == "kill left" and read_byte(ALIEN_COUNT) == 3 then
+        assert(read_byte(ALIEN_LEFT) == 10, "left live edge did not update after a kill")
+        seed_laser(103, y + 31)
+        edge_phase = "kill right"
+    elseif edge_phase == "kill right" and read_byte(ALIEN_COUNT) == 2 and not busy then
+        assert(read_byte(ALIEN_RIGHT) == 90, "right live edge did not update after a kill")
+        write_byte(GAME_INVADER_X, (-9) & 0xFF)
+        write_byte(GAME_INVADER_DIR, 0)
+        write_byte(GAME_INVADER_TICK, 5)
+        edge_steps = {}
+        edge_phase = "sparse left"
+    elseif edge_phase == "sparse left" and #edge_steps >= 2 and not busy then
+        local arrival, reversal = edge_steps[1], edge_steps[2]
+        assert(arrival.x == ((-10) & 0xFF) and arrival.dir == 0 and arrival.y == 11,
+            "sparse formation reversed before its live alien reached x=0")
+        assert(reversal.x == arrival.x and reversal.dir == 1 and y == 18,
+            "sparse formation did not descend at its live left edge")
+        assert(field_delta(reversal.field, arrival.field) == 6, "fast swarm interval was not six fields")
+        print("MC-10 game fast swarm: PASS 6 fields between steps with 2 aliens")
+        local top = 2 * (y + 28 + 2)
+        assert(count_region(analyze_pixels(), "yellow", 0, top, 2, top + 2) == 4,
+            "the leftmost live sprite did not render at pixel 0")
+        local error_message = screen:snapshot("mame-game-live-left.png")
+        if error_message then fail("live-left snapshot failed: " .. tostring(error_message)) end
+        write_byte(GAME_INVADER_X, 29)
+        write_byte(GAME_INVADER_TICK, 5)
+        edge_steps = {}
+        edge_phase = "sparse right"
+    elseif edge_phase == "sparse right" and #edge_steps >= 2 and not busy then
+        local arrival, reversal = edge_steps[1], edge_steps[2]
+        assert(arrival.x == 30 and arrival.dir == 1 and arrival.y == 18,
+            "sparse formation reversed before its live alien reached x=120")
+        assert(reversal.x == arrival.x and reversal.dir == 0 and y == 25,
+            "sparse formation did not descend at its live right edge")
+        local top = 2 * (y + 28 + 2)
+        assert(count_region(analyze_pixels(), "yellow", 254, top, 256, top + 2) == 4,
+            "the rightmost live sprite did not render at pixel 127")
+        local error_message = screen:snapshot("mame-game-live-right.png")
+        if error_message then fail("live-right snapshot failed: " .. tostring(error_message)) end
+        print("MC-10 game swarm edges: PASS full left=0, sparse left=0 (-10+10), sparse right=120 (30+90)")
+        for offset = 0, 54 do write_byte(ALIEN_LIVE + offset, saved_live[offset]) end
+        write_byte(ALIEN_COUNT, count_live_aliens())
+        write_byte(ALIEN_LEFT, 0)
+        write_byte(ALIEN_RIGHT, 100)
+        write_byte(GAME_INVADER_X, 0x14)
+        write_byte(GAME_INVADER_Y, 0x19)
+        write_byte(GAME_INVADER_DIR, 1)
+        write_byte(GAME_INVADER_TICK, read_byte(ALIEN_COUNT) - 1)
+        print("MC-10 game fixture: formation seeded at X=14 Y=19 facing right")
+        phase = "waiting for formation descent"
+        phase_deadline = frame + GAME_TIMEOUT_FRAMES
+    end
+    return true
+end
+
 local function verify_game_input()
     local player_x = read_byte(GAME_PLAYER_X)
 
@@ -435,116 +656,63 @@ local function verify_game_input()
             return nil, message
         end
         initial_player_x = player_x
-        post_game_key("A", "A (move left)", "waiting for left movement")
+        previous_player_x = player_x
+        movement_index = 1
+        phase = "checking matrix movement"
+        phase_deadline = frame + GAME_TIMEOUT_FRAMES
+        set_movement_case()
         return true
     end
 
-    if phase == "waiting for left movement" then
-        if player_x < initial_player_x then
-            movement_stable_x = player_x
-            movement_stable_frame = frame + 30
-            phase = "settling after left movement"
-            return true
-        end
-        return nil, string.format("A did not move the player left from %02X", initial_player_x)
-    end
-
-    if phase == "settling after left movement" then
-        if player_x ~= movement_stable_x then
-            movement_stable_x = player_x
-            movement_stable_frame = frame + 30
-        elseif frame >= movement_stable_frame then
-            left_player_x = player_x
-            print(string.format(
-                "MC-10 game input: LEFT PASS player-x=%02X->%02X",
-                initial_player_x,
-                player_x))
-            post_game_key("D", "D (move right)", "waiting for first right movement")
-        end
-        return true
-    end
-
-    if phase == "waiting for first right movement" then
-        if player_x > left_player_x then
-            movement_stable_x = player_x
-            movement_stable_frame = frame + 30
-            phase = "settling after first right movement"
-            return true
-        end
-        return nil, string.format("D did not move the player right from %02X: got %02X", left_player_x, player_x)
-    end
-
-    if phase == "settling after first right movement" then
-        if player_x ~= movement_stable_x then
-            movement_stable_x = player_x
-            movement_stable_frame = frame + 30
-        elseif frame >= movement_stable_frame then
-            right_player_x = player_x
-            print(string.format(
-                "MC-10 game input: RIGHT PASS player-x=%02X->%02X",
-                left_player_x,
-                player_x))
-            post_game_key("D", "D (position for collision)", "waiting for collision alignment")
-        end
-        return true
-    end
+    if phase == "checking matrix movement" then return true end
 
     if phase == "waiting for collision alignment" then
-        if player_x > right_player_x then
-            movement_stable_x = player_x
-            movement_stable_frame = frame + 30
-            phase = "settling after collision alignment"
-            return true
-        end
-        return nil, string.format(
-            "second D did not advance the collision position beyond %02X: got %02X",
-            right_player_x,
-            player_x)
-    end
-
-    if phase == "waiting for gap correction" then
-        if player_x ~= movement_stable_x then
-            movement_stable_x = player_x
-            movement_stable_frame = frame + 30
-            phase = "settling after collision alignment"
+        -- Wait for two full-population steps before firing down the central gap.
+        if #march_steps >= 2 then
+            write_byte(GAME_PLAYER_X, 61)
+            phase = "waiting for cannon position"
         end
         return true
     end
 
-    if phase == "settling after collision alignment" then
-        if player_x ~= movement_stable_x then
-            movement_stable_x = player_x
-            movement_stable_frame = frame + 30
-        elseif frame >= movement_stable_frame then
-            -- A natural-key press can span several 60 Hz updates. X=13..16
-            -- puts the bullet in byte columns 14..17 between the shields.
-            if player_x < 13 or player_x > 16 then
-                local key = player_x < 13 and "D" or "A"
-                keyboard:post_coded(key)
-                phase = "waiting for gap correction"
-                return true
-            end
-            print(string.format(
-                "MC-10 game input: COLLISION ALIGN PASS player-x=%02X",
-                player_x))
+    if phase == "waiting for cannon position" then
+        if read_byte(DRAW_PLAYER_X) == player_x then
+            print(string.format("MC-10 game input: COLLISION ALIGN PASS player-x=%02X", player_x))
             live_aliens_at_start = count_live_aliens()
-            post_game_key("{SPACE}", "SPACE (fire)", "waiting for bullet launch")
+            press_space("SPACE (fire)", "waiting for bullet launch")
         end
         return true
     end
 
     if phase == "waiting for bullet launch" then
         if read_byte(GAME_BULLET_ACTIVE) ~= 0 then
+            space_key:clear_value()
             local bullet_x = read_byte(GAME_BULLET_X)
             local bullet_y = read_byte(GAME_BULLET_Y)
-            if bullet_x ~= player_x + 1 then
+            if bullet_x ~= player_x + 3 then
                 return nil, string.format(
                     "Space launched a bullet at unexpected X: player=%02X bullet=%02X",
                     player_x,
                     bullet_x)
             end
-            if bullet_y == 0 or bullet_y > 0x4E then
+            if bullet_y == 0 or bullet_y > 0x4D then
                 return nil, string.format("Space launched a bullet at unexpected Y: %02X", bullet_y)
+            end
+            -- Game state can advance before MAME finishes the corresponding
+            -- scanlines. Capture only once the five-pixel bullet is visible.
+            local metrics = analyze_pixels()
+            local x = 2 * bullet_x
+            local visible = false
+            for y = bullet_y, math.min(bullet_y + 2, 77) do
+                local top = 2 * y
+                if count_region(metrics, "yellow", x, top, x + 2, top + 6) == 12
+                    and count_region(metrics, "green", x, top + 6, x + 2, top + 10) == 8 then
+                    visible = true
+                    break
+                end
+            end
+            if not visible then
+                return nil, "the active bullet's five-pixel sprite has not rendered"
             end
             local error_message = screen:snapshot("mame-game-fired.png")
             if error_message then
@@ -564,6 +732,7 @@ local function verify_game_input()
     if phase == "waiting for alien collision" then
         local live_aliens = count_live_aliens()
         if live_aliens < live_aliens_at_start and score_is_nonzero() then
+            assert(read_byte(ALIEN_COUNT) == live_aliens, "alien count did not track the kill")
             local metrics = analyze_pixels()
             local error_message = screen:snapshot("mame-game-collision.png")
             if error_message then
@@ -587,7 +756,7 @@ local function verify_game_input()
                 metrics.counts.red,
                 metrics.counts.yellow,
                 metrics.counts.other))
-            phase = "waiting for natural alien shot"
+            phase = "waiting for movement cadences"
             phase_deadline = frame + GAME_TIMEOUT_FRAMES
             return true
         end
@@ -601,6 +770,15 @@ local function verify_game_input()
             read_byte(GAME_SCORE_3))
     end
 
+    if phase == "waiting for movement cadences" then
+        if verify_cadences() then
+            edge_phase = "pending"
+            phase = "waiting for natural alien shot"
+            phase_deadline = frame + GAME_TIMEOUT_FRAMES
+        end
+        return true
+    end
+
     if phase == "waiting for natural alien shot" then
         if read_byte(GAME_ALIEN_SHOT_ACTIVE) ~= 0 then
             local shot_x = read_byte(GAME_ALIEN_SHOT_X)
@@ -608,7 +786,7 @@ local function verify_game_input()
             if shot_x > 0x1F then
                 return nil, string.format("alien shot X is outside the playfield: %02X", shot_x)
             end
-            if shot_y < 0x20 or shot_y > 0x5E then
+            if shot_y < 0x20 or shot_y > 0x53 then
                 return nil, string.format("alien shot Y is outside the descent path: %02X", shot_y)
             end
             local error_message = screen:snapshot("mame-game-alien-shot.png")
@@ -622,14 +800,14 @@ local function verify_game_input()
                 read_byte(GAME_ALIEN_SHOT_TICK)))
 
             local metrics = analyze_pixels()
-            shield_yellow_before = shield_yellow_count(metrics)
+            shield_lit_before = shield_lit_count(metrics, SHIELD_LEFT, SHIELD_RIGHT)
             if read_byte(GAME_SHIELDS_ACTIVE) == 0 then
                 return nil, "shields became inactive before the shield-damage fixture"
             end
-            if shield_yellow_before < 20 then
+            if shield_lit_before < 20 then
                 return nil, string.format(
-                    "first shield has insufficient yellow pixels before damage: %d",
-                    shield_yellow_before)
+                    "first shield has insufficient lit pixels before damage: %d",
+                    shield_lit_before)
             end
 
             -- Keep the natural activation check above, then place the active
@@ -637,10 +815,10 @@ local function verify_game_input()
             -- shield. This makes shield damage deterministic while the normal
             -- game_alien_shot_update routine performs the collision.
             program_space:write_u8(GAME_ALIEN_SHOT_X, 0x04)
-            program_space:write_u8(GAME_ALIEN_SHOT_Y, 0x45)
+            program_space:write_u8(GAME_ALIEN_SHOT_Y, 0x41)
             program_space:write_u8(GAME_ALIEN_SHOT_TICK, 0x01)
             program_space:write_u8(GAME_ALIEN_SHOT_ACTIVE, 0x01)
-            print("MC-10 game fixture: alien shot seeded at shield X=04 Y=45 TICK=01")
+            print("MC-10 game fixture: alien shot seeded at shield X=04 Y=41 TICK=01")
             phase = "waiting for shield damage"
             phase_deadline = frame + GAME_TIMEOUT_FRAMES
             return true
@@ -651,31 +829,31 @@ local function verify_game_input()
     if phase == "waiting for shield damage" then
         if read_byte(GAME_ALIEN_SHOT_ACTIVE) == 0 then
             local metrics = analyze_pixels()
-            local shield_yellow_after = shield_yellow_count(metrics)
-            if shield_yellow_after >= shield_yellow_before then
+            local shield_lit_after = shield_lit_count(metrics, SHIELD_LEFT, SHIELD_RIGHT)
+            if shield_lit_after >= shield_lit_before then
                 return nil, string.format(
-                    "alien shot ended without reducing first-shield yellow pixels: %d->%d",
-                    shield_yellow_before,
-                    shield_yellow_after)
+                    "alien shot ended without reducing first-shield lit pixels: %d->%d",
+                    shield_lit_before,
+                    shield_lit_after)
             end
             local error_message = screen:snapshot("mame-game-shield-damage.png")
             if error_message then
                 fail("shield-damage snapshot failed: " .. tostring(error_message))
             end
             print(string.format(
-                "MC-10 game shield damage: PASS yellow=%d->%d shot-active=%d",
-                shield_yellow_before,
-                shield_yellow_after,
+                "MC-10 game shield damage: PASS lit=%d->%d shot-active=%d",
+                shield_lit_before,
+                shield_lit_after,
                 read_byte(GAME_ALIEN_SHOT_ACTIVE)))
             -- Seed the normal alien-shot collision one pixel-coordinate step
             -- above the player. The next game update must spend one life and
             -- reset the active formation and player state.
             player_lives_before = read_byte(GAME_LIVES)
-            write_byte(GAME_ALIEN_SHOT_X, 0x10)
-            write_byte(GAME_ALIEN_SHOT_Y, 0x51)
+            write_byte(GAME_ALIEN_SHOT_X, (player_x + 3) // 4)
+            write_byte(GAME_ALIEN_SHOT_Y, 0x4D)
             write_byte(GAME_ALIEN_SHOT_TICK, 0x01)
             write_byte(GAME_ALIEN_SHOT_ACTIVE, 0x01)
-            print("MC-10 game fixture: alien shot seeded at player X=10 Y=51 TICK=01")
+            print(string.format("MC-10 game fixture: alien shot seeded at player X=%02X Y=4D TICK=01", player_x))
             phase = "waiting for player damage"
             phase_deadline = frame + GAME_TIMEOUT_FRAMES
             return true
@@ -690,7 +868,7 @@ local function verify_game_input()
         if player_lives_before == 3
             and read_byte(GAME_LIVES) == player_lives_before - 1
             and read_byte(GAME_ALIEN_SHOT_ACTIVE) == 0
-            and read_byte(GAME_PLAYER_X) == 0x0F
+            and read_byte(GAME_PLAYER_X) == PLAYER_START_X
             and read_byte(GAME_INVADER_X) == 0x08
             and read_byte(GAME_INVADER_Y) == 0x04 then
             local error_message = screen:snapshot("mame-game-player-hit.png")
@@ -699,24 +877,21 @@ local function verify_game_input()
             end
             print("MC-10 game player damage: PASS lives=3->2 player/formation reset")
             local metrics = analyze_pixels()
-            shields_before_descent = all_shield_yellow_count(metrics)
+            shields_before_descent = all_shield_lit_count(metrics)
             if read_byte(GAME_SHIELDS_ACTIVE) == 0 or shields_before_descent < 20 then
                 return nil, string.format(
-                    "shields are not available before descent: active=%d yellow=%d",
+                    "shields are not available before descent: active=%d lit=%d",
                     read_byte(GAME_SHIELDS_ACTIVE),
                     shields_before_descent)
             end
 
-            -- Force the right-edge branch on the next normal game update.
-            -- Y=19 plus the seven-pixel descent reaches Y=20, which is the
-            -- game rule that clears the persistent shield region.
-            write_byte(GAME_INVADER_X, 0x14)
-            write_byte(GAME_INVADER_Y, 0x19)
-            write_byte(GAME_INVADER_DIR, 0x01)
-            write_byte(GAME_INVADER_TICK, 0x0F)
-            write_byte(FORMATION_BUSY, 0x00)
-            print("MC-10 game fixture: formation seeded at X=14 Y=19 DIR=01 TICK=0F")
-            phase = "waiting for formation descent"
+            saved_live = {}
+            for offset = 0, 54 do saved_live[offset] = read_byte(ALIEN_LIVE + offset) end
+            write_byte(GAME_INVADER_X, 1)
+            write_byte(GAME_INVADER_DIR, 0)
+            write_byte(GAME_INVADER_TICK, read_byte(ALIEN_COUNT) - 1)
+            phase = "checking swarm edges"
+            edge_phase = "full left"
             phase_deadline = frame + GAME_TIMEOUT_FRAMES
             return true
         end
@@ -729,12 +904,14 @@ local function verify_game_input()
             read_byte(GAME_INVADER_Y))
     end
 
+    if phase == "checking swarm edges" then return verify_swarm_edges() end
+
     if phase == "waiting for formation descent" then
         if read_byte(GAME_INVADER_Y) == 0x20
             and read_byte(GAME_INVADER_DIR) == 0
             and read_byte(GAME_SHIELDS_ACTIVE) == 0 then
             local metrics = analyze_pixels()
-            local shields_after = all_shield_yellow_count(metrics)
+            local shields_after = all_shield_lit_count(metrics)
             if shields_after >= shields_before_descent then
                 return nil, string.format(
                     "formation descended but shield pixels did not clear: %d->%d",
@@ -752,19 +929,19 @@ local function verify_game_input()
             end
             print("MC-10 game formation descent: PASS y=19->20 dir=01->00")
             print(string.format(
-                "MC-10 game shield clear: PASS yellow=%d->%d shields-active=1->0",
+                "MC-10 game shield clear: PASS lit=%d->%d shields-active=1->0",
                 shields_before_descent,
                 shields_after))
             -- Force the next left-edge descent to reach the player level.
             -- Y=31 plus seven pixels becomes Y=38, which is the
             -- formation/player collision threshold.
             formation_collision_lives_before = read_byte(GAME_LIVES)
-            write_byte(GAME_INVADER_X, 0x08)
+            write_byte(GAME_INVADER_X, 0)
             write_byte(GAME_INVADER_Y, 0x31)
             write_byte(GAME_INVADER_DIR, 0x00)
-            write_byte(GAME_INVADER_TICK, 0x0F)
+            write_byte(GAME_INVADER_TICK, read_byte(ALIEN_COUNT) - 1)
             write_byte(FORMATION_BUSY, 0x00)
-            print("MC-10 game fixture: formation seeded at X=08 Y=31 DIR=00 TICK=0F")
+            print("MC-10 game fixture: formation seeded at X=00 Y=31 facing left")
             phase = "waiting for formation player collision"
             phase_deadline = frame + GAME_TIMEOUT_FRAMES
             return true
@@ -782,7 +959,7 @@ local function verify_game_input()
         if formation_collision_lives_before == 2
             and read_byte(GAME_LIVES) == formation_collision_lives_before - 1
             and read_byte(GAME_OVER) == 0
-            and read_byte(GAME_PLAYER_X) == 0x0F
+            and read_byte(GAME_PLAYER_X) == PLAYER_START_X
             and read_byte(GAME_INVADER_Y) == 0x04 then
             local error_message = screen:snapshot("mame-game-formation-player-collision.png")
             if error_message then
@@ -795,12 +972,12 @@ local function verify_game_input()
             -- Repeat the same collision with the final remaining life. The
             -- normal game_set_game_over path must latch GAME_OVER and stop
             -- simulation updates.
-            write_byte(GAME_INVADER_X, 0x08)
+            write_byte(GAME_INVADER_X, 0)
             write_byte(GAME_INVADER_Y, 0x31)
             write_byte(GAME_INVADER_DIR, 0x00)
-            write_byte(GAME_INVADER_TICK, 0x0F)
+            write_byte(GAME_INVADER_TICK, read_byte(ALIEN_COUNT) - 1)
             write_byte(FORMATION_BUSY, 0x00)
-            print("MC-10 game fixture: final formation collision seeded at X=08 Y=31")
+            print("MC-10 game fixture: final formation collision seeded at X=00 Y=31")
             phase = "waiting for final life loss"
             phase_deadline = frame + GAME_TIMEOUT_FRAMES
             return true
@@ -817,7 +994,7 @@ local function verify_game_input()
     if phase == "waiting for final life loss" then
         if read_byte(GAME_LIVES) == 0
             and read_byte(GAME_OVER) == 1
-            and read_byte(GAME_INVADER_X) == 0x08
+            and read_byte(GAME_INVADER_X) == 0
             and read_byte(GAME_INVADER_Y) == 0x38
             and read_byte(GAME_INVADER_DIR) == 0x01 then
             game_over_frame = read_byte(GAME_FRAME)
@@ -825,7 +1002,8 @@ local function verify_game_input()
                 "MC-10 game final-life: PASS lives=1->0 game-over=1 frame=%02X",
                 game_over_frame))
             phase = "checking game-over stability"
-            phase_deadline = frame + GAME_OVER_STABLE_FRAMES
+            game_over_until = frame + GAME_OVER_STABLE_FRAMES
+            phase_deadline = game_over_until + GAME_TIMEOUT_FRAMES
             return true
         end
         return nil, string.format(
@@ -848,7 +1026,7 @@ local function verify_game_input()
                 read_byte(GAME_FRAME),
                 game_over_frame)
         end
-        if frame >= phase_deadline then
+        if frame >= game_over_until then
             local metrics = analyze_pixels()
             local title = count_region(metrics, "red", 2 * 18, 2 * 23, 2 * 110, 2 * 35)
             local instruction = count_region(metrics, "yellow", 2 * 8, 2 * 49, 2 * 120, 2 * 57)
@@ -868,7 +1046,7 @@ local function verify_game_input()
                 "MC-10 game over screen: PASS title-red=%d instruction-yellow=%d",
                 title,
                 instruction))
-            post_game_key("{SPACE}", "SPACE (restart after game over)", "waiting for restart")
+            press_space("SPACE (restart after game over)", "waiting for restart")
             return true
         end
         return true
@@ -877,17 +1055,18 @@ local function verify_game_input()
     if phase == "waiting for restart" then
         local state, state_error = game_state_ready()
         if state and read_byte(GAME_OVER) == 0 then
+            space_key:clear_value()
             if state.bullet_active ~= 0 or state.alien_shot_active ~= 0 then
                 return nil, "restart restored the game with an active projectile"
             end
             local metrics = analyze_pixels()
             local blue_box = metrics.boxes.blue
-            local player = count_region(metrics, "red", 0, 2 * 80, ACTIVE_WIDTH, 2 * 89)
-            local shields = count_region(metrics, "yellow", 0, 2 * 68, ACTIVE_WIDTH, 2 * 80)
+            local player = player_lit_count(metrics)
+            local shields = all_shield_lit_count(metrics)
             if not blue_box or metrics.counts.blue < ACTIVE_PIXELS * 0.70 then
                 return nil, "restart did not restore the blue CG3 playfield"
             end
-            if player < 30 or shields < 80 then
+            if player ~= 24 * 4 or shields ~= 4 * 90 * 4 then
                 return nil, string.format(
                     "restart did not restore player/shields: player=%d shields=%d",
                     player,
@@ -942,22 +1121,28 @@ frame_subscription = emu.add_machine_frame_notifier(function()
         trace_state("waiting")
     end
 
-    if exec_sent and not calibration_accept_sent
+    if exec_sent and not calibration_accept_sent and not keyboard.is_posting
         and read_byte(GAME_CAL_MODE) == 1
         and read_byte(GAME_DEMO_TICK) ~= 0 and calibration_ready() then
+        keyboard.in_use = false
         write_byte(GAME_CAL_COMMAND, 0x02)
         calibration_accept_sent = true
         print(string.format("MC-10 MAME host command accepts startup calibration at frame %d", frame))
     end
 
-    if exec_sent and phase ~= "complete" and frame <= phase_deadline and game_main_loop_active() then
-        local ok, message = verify_game_input()
+    local game_over_ready = phase == "checking game-over stability"
+        and read_byte(BEAM_TRANSITION) == 0
+    if exec_sent and phase ~= "complete" and frame <= phase_deadline
+        and (game_main_loop_active() or game_over_ready) then
+        local called, ok, message = pcall(verify_game_input)
+        if not called then fail(ok) end
         if ok then
+            last_message = nil
             return
         end
         last_message = message
         if frame == phase_deadline then
-            fail(message or "initial game screen did not render")
+            fail(message or (phase .. " timed out"))
         end
     elseif exec_sent and phase ~= "complete" and frame > phase_deadline then
         fail(last_message or (phase .. " timed out"))

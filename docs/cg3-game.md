@@ -11,24 +11,31 @@ The playfield is arranged for the MC-10's horizontal monitor presentation:
 
 | Region | CG3 coordinates | Content |
 | --- | --- | --- |
-| Bonus lane | y=1 | Optional bonus ship crossing the top lane |
-| Formation | y=4, 11, 18, 25, 32 | 11 columns: smaller pointy red octopuses, two green crab rows, two yellow squid rows |
-| Shields | y=70 | Four seven-row structures, close to the player |
-| Active ship | y=82 | Player-controlled ship |
-| Status row | y=90 | Four score digits at the lower left and one ship icon per remaining life at the lower right |
+| Bonus lane | y=0–3 | Two alternating 8×4 UFO frames |
+| Formation | y=4, 11, 18, 25, 32 | Five rows of eleven 8×5 aliens: one squid row, two crab rows, two octopus rows |
+| Shields | x=8, 40, 72, 104; y=70–76 | Four destructible 16×7 shields, each formed by two adjacent tiles |
+| Active ship | y=82–86 | 8×5 player cannon that moves one pixel per field |
+| Ground | y=88 | One green scanline across the full width |
+| Status row | y=90–95 | Four 4×5 score digits at y=90 and three 8×4 life cells at y=92 |
 
-There is no score or status text above the formation. The low-resolution CG3
-renderer uses pixel-packed eight-pixel silhouettes. Each alien has a ten-pixel
-horizontal pitch, leaving two pixels between columns, and successive rows are
-seven pixels apart. The blue playfield is the GYBR blue value. The four GYBR
-values used by the game are:
+The alien formation starts at x=8 with a ten-pixel horizontal pitch and a
+seven-scanline vertical pitch. Each alien type has two animation frames,
+each packed for all four horizontal offsets within a CG3 byte. The UFO
+ends at scanline 3, immediately above the formation. The player bullet is
+1×5 and launches from the cannon's left center pixel. The alien shot is a
+two-frame 2×5 zig-zag. Each projectile saves one video byte per scanline,
+draws only its lit pixels, and restores the saved bytes when it moves.
 
 | Value | GYBR color | Usage |
 | ---: | --- | --- |
-| 0 | green | Middle alien rows |
-| 1 | yellow | Squids, shields, score, life icons, and player shots |
+| 0 | green | Crabs, shields, cannon, UFO, life icons, player shots, and ground |
+| 1 | yellow | Aliens, shields, cannon, UFO, HUD, and projectiles |
 | 2 | blue | Background and damaged shield pixels |
-| 3 | red | Octopus row, player ship, and alien shots |
+| 3 | red | Squids, octopuses, cannon, UFO, life icons, and alien shots |
+
+Run `python3 scripts/make_tilesheet_8x8.py` with Pillow to regenerate
+the PNG artwork and `src/sprites-8x8.inc`. The `--check` option compares
+the assembly include with the source tile grids and needs only Python.
 
 The timer compare vector is stored at `$4206-$4208`, which is inside the CG3
 display RAM. The initial formation y-coordinate and its seven-pixel row spacing
@@ -36,7 +43,7 @@ leave that scanline clear. Each update masks interrupts while drawing and
 reinstalls the vector after any video-RAM writes.
 
 The direct-page game state occupies `$00E0-$00FF`. The alien live table and
-renderer workspace occupy `$4C00-$4C6B`, immediately after the visible CG3
+renderer workspace occupy `$4C00-$4CB8`, immediately after the visible CG3
 surface. This placement is required because the MC-10 CPU-resident direct-page
 RAM does not provide portable storage at `$0100-$015A`; MAME leaves that range
 unmapped while its configurable RAM device begins at `$4000`.
@@ -73,32 +80,42 @@ The practical options are:
 The current game uses the second option. Moving objects use committed
 screen-state records, so an unchanged object produces no video writes. When an
 object moves, its old sprite is erased and its new sprite is drawn; the player
-is drawn last so projectile and bonus writes cannot cover it in the same update.
+is drawn after the lower-half projectile pass. The UFO is drawn after the
+upper-half projectile pass. Each ship erases its exact old byte footprint.
 The score and lives HUD is also redrawn only after its state changes.
 
 A horizontal formation move is represented as five row regions. On each compare
 event, one row is erased at the previous formation position and redrawn at the
-new position. Each row first finds its first and last live alien, skips empty
-leading and trailing columns, and still tests every column inside the span so
-gaps created by destroyed aliens remain gaps. The row's four or five occupied
-scanlines are touched; blank scanlines, shields, status, and the other formation
-rows are skipped. The tradeoff is that a formation translation can be visibly
-skewed for up to five fields while its rows are being updated.
+new position. Every row is staged over blue using its live cells and copied
+within the beam-safe window. During a march, laser collision uses the row's
+visible position and animation frame. A full translation takes five fields,
+so rows can briefly appear at different march positions.
 
 ## Game rules implemented
 
-- A/D moves the active ship within the display bounds.
-- Space fires one player shot at a time.
-- The formation alternates direction and descends one row at each horizontal
-  edge. Its initial movement is deliberately slower than the timer cadence so
-  the full formation remains playable on the first wave.
-- Player shots remove an alien and add its row value to the decimal score.
-- Alien shots fall from the formation. A hit on a lit shield pixel removes a
-  small cross-shaped group of pixels, producing a persistent burrow.
-- A shot that reaches the player costs one life. A formation descending to the
-  player level also costs one life and restarts the formation position.
-- The bonus ship periodically crosses the bonus lane and awards 50 points when
-  hit.
+- Holding A or D moves the cannon one pixel per field, about 60 pixels per
+  second at 59.923 Hz. Pressing the opposite key reverses direction on the
+  next field, and releasing it resumes the direction of the key still held.
+  Releasing both stops the cannon. If both are pressed on the same field
+  from rest, the cannon stays still until one is released. Space fires one
+  laser at a time, including while moving.
+- The formation moves one pixel and flips its leg animation every
+  `max(ALIEN_COUNT, 6)` fields. The interval starts at 55 fields (0.918 s),
+  drops by one field per kill above six survivors, and bottoms out at six
+  fields (0.100 s). A new march waits until the current row updates finish.
+- On reaching a screen edge, the next march reverses and descends seven
+  scanlines. The live outer columns determine the edges. The leftmost surviving
+  alien reaches x=0 and the rightmost reaches x=120, covering through x=127.
+  The logical column-zero origin can wrap below zero when left columns are empty.
+- The laser tip checks the occupied sprite pixels of the aliens and UFO and
+  the exact shield pixel in its lane. An alien hit decrements the live count
+  and adds the appropriate row score.
+- Alien shots spawn below a live invader. A shield hit leaves a persistent
+  crater. An alien shot or overlapping descending invader costs one life.
+  The ground line clips formation rendering. The descent after the formation
+  reaches the cannon's level costs a life if the cannon is still alive.
+- The UFO moves one pixel every four fields, about 15 pixels per second. Its
+  120-pixel traverse takes 480 fields, or 8.01 seconds. A hit awards 50 points.
 
 ## Build and run
 

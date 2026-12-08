@@ -83,7 +83,14 @@ check_tools() {
 build() {
     check_tools
     mkdir -p "$BUILD_DIR"
-    "$ASSEMBLER" -s -o "$HEX" "$SOURCE" > "$LISTING"
+    # Resolve caller-relative overrides before entering the INCLUDE directory.
+    local assembler="$ASSEMBLER"
+    local hex
+    if [[ "$assembler" == */* && "$assembler" != /* ]]; then
+        assembler="$PWD/$assembler"
+    fi
+    hex="$(cd "$BUILD_DIR" && pwd)/$PREFIX.hex"
+    (cd "$ROOT/src" && "$assembler" -s -o "$hex" "$SOURCE") > "$LISTING"
     python3 "$ROOT/scripts/hex_to_raw.py" \
         --input "$HEX" \
         --output "$BIN" \

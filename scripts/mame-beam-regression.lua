@@ -52,8 +52,7 @@ local function beam_frame()
         ready = true
         if space:read_u8(0x4C70) == 1 then demo_frames = demo_frames + 1 end
     end
-    -- Keep playing after the restart so the formation naturally crosses
-    -- the midpoint and redraws several rows entirely in the lower half.
+    -- Count sustained play with several alien rows in the lower half.
     if game_passed and space:read_u8(0x00F1) >= 0x20 then
         deep_fields = deep_fields + 1
         if deep_fields >= 60 then machine:exit() end
@@ -145,4 +144,12 @@ end)
 
 local source = debug.getinfo(1, "S").source:sub(2)
 local harness = assert(loadfile((source:gsub("[^/\\]+$", "mame-game-regression.lua")), "t", _ENV))
-harness(function() return demo_frames >= 120 end, function() game_passed = true end)
+harness(function() return demo_frames >= 120 end, function()
+    -- Position the fresh formation for a normal edge descent into the lower
+    -- half. An unattended full wave can lose a life before reaching it.
+    space:write_u8(0x00F0, 20)
+    space:write_u8(0x00F1, 25)
+    space:write_u8(0x00F2, 1)
+    space:write_u8(0x00F3, space:read_u8(0x4CB6) - 1)
+    game_passed = true
+end)

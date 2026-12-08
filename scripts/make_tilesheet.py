@@ -1,6 +1,7 @@
-"""Create the Tiled tilesheet from the game's CG3 sprite masks.
+"""Create the legacy 16x16 CG3 reference tilesheet.
 
-The source masks below mirror the tables in src/main.s. Each mask byte
+For the current game art and assembly tables, use make_tilesheet_8x8.py.
+Each legacy mask byte
 contains four pixels, with bit 3 as the leftmost pixel. The output is a
 nearest-neighbour 4x presentation of 16x16 tiles, using the MC-10 palette
 captured by the project emulator.

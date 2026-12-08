@@ -4,7 +4,9 @@ param(
     [string]$RomPath,
     [ValidateRange(1.01, 20.0)]
     [double]$LoadSpeed = 4.0,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$Cassette,
+    [string]$BinPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,9 +43,16 @@ if (-not $RomPath) {
     throw 'MAME ROM path was not found. Set MC10_MAME_ROMPATH or pass -RomPath.'
 }
 
-$cassette = Join-Path $projectRoot 'build\space-invaders.c10'
 $luaScript = Join-Path $projectRoot 'scripts\mame-manual-play.lua'
-if (-not $SkipBuild) {
+if ($Cassette -and $BinPath) {
+    throw '-BinPath applies to direct RAM loading.'
+}
+if (-not $Cassette -and -not $BinPath) {
+    $BinPath = $env:MC10_MAME_GAME_BIN
+}
+$useExistingBinary = -not $Cassette -and $BinPath
+
+if (-not $SkipBuild -and -not $useExistingBinary) {
     $linuxRoot = (& wsl.exe --exec wslpath -a -u $projectRoot).Trim()
     if ($LASTEXITCODE -ne 0 -or -not $linuxRoot) {
         throw 'WSL could not resolve the project directory.'
@@ -53,26 +62,47 @@ if (-not $SkipBuild) {
         exit $LASTEXITCODE
     }
 }
-if (-not (Test-Path -LiteralPath $cassette -PathType Leaf)) {
-    throw "Game cassette was not found: $cassette. Run the build or omit -SkipBuild."
-}
-
-$speedText = $LoadSpeed.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture)
 $arguments = @(
     'mc10',
     '-noreadconfig',
     '-skip_gameinfo',
     '-ramsize', '20K',
     '-rompath', $RomPath,
-    '-cass', $cassette,
-    '-autoboot_delay', '2',
     '-autoboot_script', $luaScript,
-    '-speed', $speedText,
-    '-throttle',
     '-window'
 )
 
-Write-Host "Launching MAME at ${speedText}x until the game loop is ready, then 1x."
-Write-Host 'Controls: A/D move, Space fire, Space restarts after game over.'
-& $MamePath @arguments
+if ($Cassette) {
+    $cassettePath = Join-Path $projectRoot 'build\space-invaders.c10'
+    if (-not (Test-Path -LiteralPath $cassettePath -PathType Leaf)) {
+        throw "Game cassette was not found: $cassettePath. Run the build or omit -SkipBuild."
+    }
+    $mode = 'cassette'
+    $speedText = $LoadSpeed.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture)
+    $arguments += @('-cass', $cassettePath, '-autoboot_delay', '2', '-speed', $speedText, '-throttle')
+    Write-Host "Loading the MAME cassette at ${speedText}x until the game loop is ready, then 1x."
+} else {
+    if (-not $BinPath) {
+        $BinPath = Join-Path $projectRoot 'build\space-invaders.bin'
+    }
+    if (-not (Test-Path -LiteralPath $BinPath -PathType Leaf)) {
+        throw "Game binary was not found: $BinPath. Run the build or supply an existing binary with -BinPath."
+    }
+    $BinPath = (Resolve-Path -LiteralPath $BinPath).Path
+    $mode = 'direct'
+    $arguments += @('-autoboot_delay', '0', '-speed', '1', '-nothrottle')
+    Write-Host "Loading $BinPath directly into MC-10 RAM."
+}
+
+Write-Host 'Press Enter to start play from the calibration demo. A/D move, Space fires or restarts.'
+$previousMode = $env:MC10_MAME_MANUAL_MODE
+$previousBin = $env:MC10_MAME_GAME_BIN
+try {
+    $env:MC10_MAME_MANUAL_MODE = $mode
+    $env:MC10_MAME_GAME_BIN = $BinPath
+    & $MamePath @arguments
+} finally {
+    $env:MC10_MAME_MANUAL_MODE = $previousMode
+    $env:MC10_MAME_GAME_BIN = $previousBin
+}
 exit $LASTEXITCODE
