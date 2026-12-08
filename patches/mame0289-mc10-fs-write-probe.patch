@@ -1,0 +1,156 @@
+diff --git a/src/mame/trs/mc10.cpp b/src/mame/trs/mc10.cpp
+index 671a7a0..9af2ba8 100644
+--- a/src/mame/trs/mc10.cpp
++++ b/src/mame/trs/mc10.cpp
+@@ -52,6 +52,8 @@ public:
+ 	void alice(machine_config &config);
+ 	void mc10_bfff_w_dac(uint8_t data);
+ 	uint8_t mc10_bfff_r();
++	uint8_t mc10_timing_probe_r(offs_t offset);
++	void mc10_timing_probe_w(offs_t offset, uint8_t data);
+ 
+ protected:
+ 	void mc10_bfff_w(uint8_t data);
+@@ -62,6 +62,9 @@ protected:
+ 	void mc10_port2_w(uint8_t data);
+ 
+ 	uint8_t mc6847_videoram_r(offs_t offset);
++	void mc10_fsync_w(int state);
++	void mc10_vram_write_tap(offs_t offset, uint8_t &data, uint8_t mem_mask);
++	void mc10_timing_probe_clear();
+ 
+ 	// device-level overrides
+ 	virtual void driver_start() override;
+@@ -74,6 +79,15 @@ protected:
+ 	uint8_t m_keyboard_strobe = 0;
+ 	uint8_t m_port2 = 0;
+ 
++	bool m_fsync = false;
++	uint16_t m_fsync_edges = 0;
++	uint16_t m_vram_writes = 0;
++	uint16_t m_vram_writes_fsync_high = 0;
++	uint16_t m_vram_writes_fsync_low = 0;
++	uint16_t m_last_vram_address = 0;
++	uint8_t m_last_vram_data = 0;
++	memory_passthrough_handler m_vram_trace;
++
+ 	uint8_t read_keyboard_strobe(bool single_line);
+ 
+ 	mc10cart_slot_device &mc10cart() { return *m_mc10cart; }
+@@ -236,14 +250,88 @@ TIMER_DEVICE_CALLBACK_MEMBER(alice32_state::alice32_scanline)
+     DRIVER INIT
+ ***************************************************************************/
+ 
++void mc10_state::mc10_timing_probe_clear()
++{
++	m_fsync_edges = 0;
++	m_vram_writes = 0;
++	m_vram_writes_fsync_high = 0;
++	m_vram_writes_fsync_low = 0;
++	m_last_vram_address = 0;
++	m_last_vram_data = 0;
++}
++
++void mc10_state::mc10_fsync_w(int state)
++{
++	m_fsync = bool(state);
++	if (m_fsync_edges != 0xffff)
++		m_fsync_edges++;
++}
++
++void mc10_state::mc10_vram_write_tap(offs_t offset, uint8_t &data, uint8_t mem_mask)
++{
++	(void)mem_mask;
++	if (m_vram_writes != 0xffff)
++		m_vram_writes++;
++	if (m_fsync)
++	{
++		if (m_vram_writes_fsync_high != 0xffff)
++			m_vram_writes_fsync_high++;
++	}
++	else
++	{
++		if (m_vram_writes_fsync_low != 0xffff)
++			m_vram_writes_fsync_low++;
++	}
++	m_last_vram_address = uint16_t(offset);
++	m_last_vram_data = data;
++}
++
++uint8_t mc10_state::mc10_timing_probe_r(offs_t offset)
++{
++	switch (offset)
++	{
++	case 0x00: return 0xa5; // probe signature
++	case 0x01: return 0x01; // register layout version
++	case 0x02: return m_fsync ? 1 : 0;
++	case 0x03: return 0xff;
++	case 0x04: return uint8_t(m_fsync_edges);
++	case 0x05: return uint8_t(m_fsync_edges >> 8);
++	case 0x06: return uint8_t(m_vram_writes);
++	case 0x07: return uint8_t(m_vram_writes >> 8);
++	case 0x08: return uint8_t(m_vram_writes_fsync_high);
++	case 0x09: return uint8_t(m_vram_writes_fsync_high >> 8);
++	case 0x0a: return uint8_t(m_vram_writes_fsync_low);
++	case 0x0b: return uint8_t(m_vram_writes_fsync_low >> 8);
++	case 0x0c: return uint8_t(m_last_vram_address);
++	case 0x0d: return uint8_t(m_last_vram_address >> 8);
++	case 0x0e: return m_last_vram_data;
++	default: return 0xff;
++	}
++}
++
++void mc10_state::mc10_timing_probe_w(offs_t offset, uint8_t data)
++{
++	if ((offset == 0x0f) && (data == 0xa5))
++		mc10_timing_probe_clear();
++}
++
+ void mc10_state::driver_reset()
+ {
+ 	m_keyboard_strobe = 0x00;
++	m_fsync = false;
++	mc10_timing_probe_clear();
+ }
+ 
+ void mc10_state::driver_start()
+ {
+ 	save_item(NAME(m_keyboard_strobe));
++	save_item(NAME(m_fsync));
++	save_item(NAME(m_fsync_edges));
++	save_item(NAME(m_vram_writes));
++	save_item(NAME(m_vram_writes_fsync_high));
++	save_item(NAME(m_vram_writes_fsync_low));
++	save_item(NAME(m_last_vram_address));
++	save_item(NAME(m_last_vram_data));
+ 
+ 	address_space &space = m_maincpu->space(AS_PROGRAM);
+ 	u32 ram_size = m_ram->size();
+@@ -253,7 +340,13 @@ void mc10_state::driver_start()
+ 	if (ram_size == 0x8000)
+ 		ram_size -= 0x100;
+ 
+ 	space.install_ram(0x4000, 0x4000+ram_size-1, m_ram->pointer());
++	m_vram_trace = space.install_write_tap(
++		0x4000, 0x4bff, "mc10_vram_trace",
++		[this](offs_t offset, uint8_t &data, uint8_t mem_mask)
++		{
++			mc10_vram_write_tap(offset, data, mem_mask);
++		});
+ }
+ 
+ void alice32_state::driver_start()
+@@ -272,5 +365,6 @@ void mc10_state::mc10_mem(address_map &map)
+ {
+ 	// mc10 / alice: RAM start at 0x4000, installed in driver_start
++	map(0xbfe0, 0xbfef).rw(FUNC(mc10_state::mc10_timing_probe_r), FUNC(mc10_state::mc10_timing_probe_w));
+ 	map(0xbfff, 0xbfff).rw(FUNC(mc10_state::mc10_bfff_r), FUNC(mc10_state::mc10_bfff_w));
+ 	map(0xe000, 0xffff).rom().region("maincpu", 0x0000);
+ }
+@@ -514,4 +608,6 @@ void mc10_state::mc10_video(machine_config &config)
+ 	mc6847_device &vdg(MC6847(config, "mc6847", XTAL(3'579'545)));
+ 	vdg.set_screen("screen");
+ 	vdg.input_callback().set(FUNC(mc10_state::mc6847_videoram_r));
++	vdg.fsync_wr_callback().set(FUNC(mc10_state::mc10_fsync_w));
++	vdg.fsync_wr_callback().append_output("fsync");
+ }

@@ -24,9 +24,10 @@ local load_timeout_reported = false
 local CASSETTE_START_FRAME = 240
 local EXEC_MIN_FRAME = 2400
 local TAPE_SETTLE_FRAMES = 30
-local LOAD_TIMEOUT_FRAME = 7200
-local GAME_LOOP_FIRST = 0x502C
-local GAME_LOOP_LAST = 0x503B
+local LOAD_TIMEOUT_FRAME = 9000
+-- game_main_loop through game_beam_poll in the assembler listing.
+local GAME_LOOP_FIRST = 0x503F
+local GAME_LOOP_LAST = 0x5088
 
 assert(cassette, "MC-10 cassette device not found")
 assert(keyboard and keyboard.can_post, "MC-10 natural keyboard input is unavailable")

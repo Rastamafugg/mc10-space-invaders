@@ -1,5 +1,8 @@
 build/
 .tools/
+cfg/
+history/
+snap/
 *.swp
 *.tmp
 __pycache__/

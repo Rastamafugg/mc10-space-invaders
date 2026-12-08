@@ -36,7 +36,7 @@ leave that scanline clear. Each update masks interrupts while drawing and
 reinstalls the vector after any video-RAM writes.
 
 The direct-page game state occupies `$00E0-$00FF`. The alien live table and
-renderer workspace occupy `$4C00-$4C5A`, immediately after the visible CG3
+renderer workspace occupy `$4C00-$4C6B`, immediately after the visible CG3
 surface. This placement is required because the MC-10 CPU-resident direct-page
 RAM does not provide portable storage at `$0100-$015A`; MAME leaves that range
 unmapped while its configurable RAM device begins at `$4000`.
@@ -70,14 +70,20 @@ The practical options are:
    the start marker for small dirty-region copies. It will not make a complete
    CG3 frame copy atomic.
 
-The current game uses the second option. A horizontal formation move is
-represented as five row regions. On each compare event, one row is erased at
-the previous formation position and redrawn at the new position. The row's
-four or five occupied scanlines are touched; blank scanlines, shields, status,
-and the other formation rows are skipped. This reduces each movement update to
-approximately one fifth of a full-formation redraw. The tradeoff is that a
-formation translation can be visibly skewed for up to five fields while its
-rows are being updated.
+The current game uses the second option. Moving objects use committed
+screen-state records, so an unchanged object produces no video writes. When an
+object moves, its old sprite is erased and its new sprite is drawn; the player
+is drawn last so projectile and bonus writes cannot cover it in the same update.
+The score and lives HUD is also redrawn only after its state changes.
+
+A horizontal formation move is represented as five row regions. On each compare
+event, one row is erased at the previous formation position and redrawn at the
+new position. Each row first finds its first and last live alien, skips empty
+leading and trailing columns, and still tests every column inside the span so
+gaps created by destroyed aliens remain gaps. The row's four or five occupied
+scanlines are touched; blank scanlines, shields, status, and the other formation
+rows are skipped. The tradeoff is that a formation translation can be visibly
+skewed for up to five fields while its rows are being updated.
 
 ## Game rules implemented
 

@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('build', 'run', 'utility', 'utility-run', 'calibrator', 'calibrator-run', 'irq1', 'irq1-run', 'irq1-test', 'test', 'check', 'clean')]
+    [ValidateSet('build', 'run', 'utility', 'utility-run', 'calibrator', 'calibrator-run', 'irq1', 'irq1-run', 'irq1-test', 'audio', 'audio-run', 'test', 'check', 'clean')]
     [string]$Mode = 'build'
 )
 
@@ -12,17 +12,19 @@ if ($LASTEXITCODE -ne 0 -or -not $linuxRoot) {
     throw 'WSL could not resolve the project directory.'
 }
 
-if ($Mode -in @('run', 'utility-run', 'calibrator-run', 'irq1-run')) {
+if ($Mode -in @('run', 'utility-run', 'calibrator-run', 'irq1-run', 'audio-run')) {
     $buildTarget = switch ($Mode) {
         'utility-run' { 'utility'; break }
         'calibrator-run' { 'calibrator'; break }
         'irq1-run' { 'irq1'; break }
+        'audio-run' { 'audio'; break }
         default { 'build' }
     }
     $cassetteName = switch ($Mode) {
         'utility-run' { 'environment-test.c10'; break }
         'calibrator-run' { 'timing-calibrator.c10'; break }
         'irq1-run' { 'irq1-sanity.c10'; break }
+        'audio-run' { 'audio-experiment.c10'; break }
         default { 'space-invaders.c10' }
     }
     & wsl.exe --cd $linuxRoot --exec bash "$linuxRoot/scripts/build.sh" $buildTarget

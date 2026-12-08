@@ -205,7 +205,11 @@ def check_artifacts(root: Path, build_dir: Path) -> None:
         "CAL_SWEEP_OFFSET_MAX",
         "CAL_SWEEP_HEIGHT_STATE",
         "CAL_BAND_HEIGHT",
-        "CAL_MANUAL_PHASE_STEP",
+        "CAL_MIXED_PHASE_STEP",
+        "CAL_TEST_GEOMETRY",
+        "CAL_TEST_BYTES",
+        "CAL_TEST_ROWS",
+        "CAL_RESULT",
         "CAL_SWEEP_START",
         "CAL_SWEEP_END",
         "CAL_SWEEP_HOLD_FRAMES",
@@ -215,8 +219,11 @@ def check_artifacts(root: Path, build_dir: Path) -> None:
         "cal_keyboard",
         "cal_draw_rect",
         "cal_draw_rect_negative",
-        "cal_draw_band",
-        "cal_manual_tick",
+        "cal_draw_mixed_band",
+        "cal_mixed_select_geometry",
+        "cal_mixed_draw",
+        "cal_mixed_tick",
+        "cal_mixed_redraw",
         "cal_drift_tick",
         "cal_sweep_tick",
         "cal_sweep_actual_y",
@@ -226,7 +233,7 @@ def check_artifacts(root: Path, build_dir: Path) -> None:
         "cal_key_d_sweep",
         "cal_key_w_sweep",
         "cal_key_s_sweep",
-        "cal_manual_help",
+        "cal_mixed_help",
         "cal_key_m",
         "cal_key_p",
         "TIMER_OCF_VECTOR",
@@ -344,6 +351,86 @@ def check_artifacts(root: Path, build_dir: Path) -> None:
         fail(
             "MAME Lua game harness is missing regression markers: "
             + ", ".join(missing_mame_game_harness_tokens)
+        )
+
+    mame_auto_harness = root / "scripts" / "mame-auto-calibrate.lua"
+    if not mame_auto_harness.is_file():
+        fail(f"missing MAME automatic calibration harness: {mame_auto_harness}")
+    mame_auto_harness_text = mame_auto_harness.read_text(encoding="ascii")
+    mame_auto_harness_tokens = (
+        'keyboard:post_coded("CLOADM{ENTER}")',
+        'keyboard:post_coded("EXEC{ENTER}")',
+        "cassette:play()",
+        "program_space:write_u8",
+        "GAME_CAL_MODE",
+        "GAME_CAL_COMMAND",
+        "GAME_TIMER_PERIOD_H",
+        "GAME_TIMER_PHASE_H",
+        "PROBE_BASE",
+        "SAFE_FS_LEVEL",
+        "writes_high",
+        "writes_low",
+        "candidate_better",
+        "mame-auto-calibration.json",
+        'screen:snapshot("mame-auto-calibration.png")',
+        "MC-10 auto calibration: PASS",
+        "machine:exit()",
+    )
+    missing_mame_auto_harness_tokens = [
+        token for token in mame_auto_harness_tokens if token not in mame_auto_harness_text
+    ]
+    if missing_mame_auto_harness_tokens:
+        fail(
+            "MAME automatic calibration harness is missing markers: "
+            + ", ".join(missing_mame_auto_harness_tokens)
+        )
+
+    mame_probe_patch = root / "patches" / "mame0289-mc10-fs-write-probe.patch"
+    if not mame_probe_patch.is_file():
+        fail(f"missing MAME FS/write probe patch: {mame_probe_patch}")
+    mame_probe_patch_text = mame_probe_patch.read_text(encoding="ascii")
+    mame_probe_tokens = (
+        "mc10_fsync_w",
+        "mc10_vram_write_tap",
+        "install_write_tap",
+        "fsync_wr_callback",
+        "mc10_timing_probe_r",
+        "0xbfe0",
+        "0xbfef",
+        "m_vram_writes_fsync_high",
+        "m_vram_writes_fsync_low",
+    )
+    missing_mame_probe_tokens = [
+        token for token in mame_probe_tokens if token not in mame_probe_patch_text
+    ]
+    if missing_mame_probe_tokens:
+        fail(
+            "MAME FS/write probe patch is missing markers: "
+            + ", ".join(missing_mame_probe_tokens)
+        )
+
+    mame_auto_launcher = root / "scripts" / "mame-auto-calibrate.sh"
+    if not mame_auto_launcher.is_file():
+        fail(f"missing WSL MAME automatic-calibration launcher: {mame_auto_launcher}")
+    mame_auto_launcher_text = mame_auto_launcher.read_text(encoding="ascii")
+    mame_auto_launcher_tokens = (
+        "MC10_MAME_TIMING",
+        "mame0289-mc10-fs-instrumented",
+        "wslpath",
+        "scripts/build.sh",
+        "mame-auto-calibrate.lua",
+        "-autoboot_script",
+        "-seconds_to_run",
+        "mame-auto-calibration.json",
+        "json.loads",
+    )
+    missing_mame_auto_launcher_tokens = [
+        token for token in mame_auto_launcher_tokens if token not in mame_auto_launcher_text
+    ]
+    if missing_mame_auto_launcher_tokens:
+        fail(
+            "WSL MAME automatic-calibration launcher is missing markers: "
+            + ", ".join(missing_mame_auto_launcher_tokens)
         )
 
     mame_irq1_harness = root / "scripts" / "mame-irq1-regression.lua"
@@ -469,6 +556,19 @@ def check_artifacts(root: Path, build_dir: Path) -> None:
         "CG3_GYBR",
         "SCREEN_BYTES",
         "game_draw_formation",
+        "game_render_dynamic",
+        "game_render_player_erase",
+        "game_render_player_draw",
+        "game_render_bullet_erase",
+        "game_render_shot_erase",
+        "game_render_bonus_erase",
+        "game_render_hud",
+        "FRAME_START_TICK",
+        "BEAM_MIDDLE",
+        "ROW_STAGE",
+        "game_stage_fill",
+        "game_copy_formation_line",
+        "game_draw_formation_live_col",
         "game_draw_shields",
         "game_damage_shield",
         "game_alien_shot_update",
@@ -492,6 +592,7 @@ def check_artifacts(root: Path, build_dir: Path) -> None:
         "ALIEN_LIVE",
         "$4C00",
         "$4C5A",
+        "$4C6B",
     )
     missing_game_tokens = [token for token in game_tokens if token not in game_text]
     if missing_game_tokens:
@@ -511,6 +612,7 @@ def check_artifacts(root: Path, build_dir: Path) -> None:
     print("regression: MAME Lua pixel harness markers present")
     print("regression: MAME Lua game harness markers present")
     print("regression: MAME and XRoar IRQ1 harness markers present")
+    print("regression: WSL MAME automatic-calibration launcher markers present")
     print("regression: MAME IRQ1 launcher markers present")
     print("regression: MAME manual-play launcher markers present")
     print("regression: CG3 game layout and gameplay markers present")

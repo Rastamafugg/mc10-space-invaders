@@ -41,12 +41,15 @@ local GAME_INVADER_DIR = 0x00F2
 local GAME_INVADER_TICK = 0x00F3
 local GAME_BONUS_ACTIVE = 0x00F6
 local GAME_SHIELDS_ACTIVE = 0x00FB
+local GAME_CAL_MODE = 0x4C70
+local GAME_CAL_COMMAND = 0x4C71
+local GAME_DEMO_TICK = 0x4C72
 local ALIEN_LIVE = 0x4C00
 local WORK_TEMP = 0x4C49
 local FORMATION_BUSY = 0x4C53
 
 local EXEC_MIN_FRAME = 2400
-local EXEC_TIMEOUT_FRAME = 7200
+local EXEC_TIMEOUT_FRAME = 9000
 local GAME_TIMEOUT_FRAMES = 600
 local GAME_OVER_STABLE_FRAMES = 120
 local ACTIVE_WIDTH = 256
@@ -74,6 +77,11 @@ local exec_sent = false
 local deadline = GAME_TIMEOUT_FRAMES
 local failed = false
 local last_message = nil
+local calibration_accept_sent = false
+local calibration_ready, on_pass = ...
+if type(calibration_ready) ~= "function" then
+    calibration_ready = function() return true end
+end
 local phase = "waiting for initial game screen"
 local phase_deadline = GAME_TIMEOUT_FRAMES
 local initial_player_x = nil
@@ -85,6 +93,8 @@ local shields_before_descent = nil
 local player_lives_before = nil
 local formation_collision_lives_before = nil
 local game_over_frame = nil
+local movement_stable_x = nil
+local movement_stable_frame = nil
 
 local function post_game_key(code, description, next_phase)
     keyboard:post_coded(code)
@@ -144,7 +154,7 @@ end
 
 local function game_main_loop_active()
     local pc = cpu_pc()
-    return pc >= 0x502C and pc <= 0x503B
+    return read_byte(GAME_CAL_MODE) == 0 and pc >= 0x5000 and pc <= 0x5100
 end
 
 local function rgb_from_pixel(value)
@@ -431,43 +441,96 @@ local function verify_game_input()
 
     if phase == "waiting for left movement" then
         if player_x < initial_player_x then
+            movement_stable_x = player_x
+            movement_stable_frame = frame + 30
+            phase = "settling after left movement"
+            return true
+        end
+        return nil, string.format("A did not move the player left from %02X", initial_player_x)
+    end
+
+    if phase == "settling after left movement" then
+        if player_x ~= movement_stable_x then
+            movement_stable_x = player_x
+            movement_stable_frame = frame + 30
+        elseif frame >= movement_stable_frame then
             left_player_x = player_x
             print(string.format(
                 "MC-10 game input: LEFT PASS player-x=%02X->%02X",
                 initial_player_x,
                 player_x))
             post_game_key("D", "D (move right)", "waiting for first right movement")
-            return true
         end
-        return nil, string.format("A did not move the player left from %02X", initial_player_x)
+        return true
     end
 
     if phase == "waiting for first right movement" then
         if player_x > left_player_x then
+            movement_stable_x = player_x
+            movement_stable_frame = frame + 30
+            phase = "settling after first right movement"
+            return true
+        end
+        return nil, string.format("D did not move the player right from %02X: got %02X", left_player_x, player_x)
+    end
+
+    if phase == "settling after first right movement" then
+        if player_x ~= movement_stable_x then
+            movement_stable_x = player_x
+            movement_stable_frame = frame + 30
+        elseif frame >= movement_stable_frame then
             right_player_x = player_x
             print(string.format(
                 "MC-10 game input: RIGHT PASS player-x=%02X->%02X",
                 left_player_x,
                 player_x))
             post_game_key("D", "D (position for collision)", "waiting for collision alignment")
-            return true
         end
-        return nil, string.format("D did not move the player right from %02X: got %02X", left_player_x, player_x)
+        return true
     end
 
     if phase == "waiting for collision alignment" then
         if player_x > right_player_x then
-            print(string.format(
-                "MC-10 game input: COLLISION ALIGN PASS player-x=%02X",
-                player_x))
-            live_aliens_at_start = count_live_aliens()
-            post_game_key("{SPACE}", "SPACE (fire)", "waiting for bullet launch")
+            movement_stable_x = player_x
+            movement_stable_frame = frame + 30
+            phase = "settling after collision alignment"
             return true
         end
         return nil, string.format(
             "second D did not advance the collision position beyond %02X: got %02X",
             right_player_x,
             player_x)
+    end
+
+    if phase == "waiting for gap correction" then
+        if player_x ~= movement_stable_x then
+            movement_stable_x = player_x
+            movement_stable_frame = frame + 30
+            phase = "settling after collision alignment"
+        end
+        return true
+    end
+
+    if phase == "settling after collision alignment" then
+        if player_x ~= movement_stable_x then
+            movement_stable_x = player_x
+            movement_stable_frame = frame + 30
+        elseif frame >= movement_stable_frame then
+            -- A natural-key press can span several 60 Hz updates. X=13..16
+            -- puts the bullet in byte columns 14..17 between the shields.
+            if player_x < 13 or player_x > 16 then
+                local key = player_x < 13 and "D" or "A"
+                keyboard:post_coded(key)
+                phase = "waiting for gap correction"
+                return true
+            end
+            print(string.format(
+                "MC-10 game input: COLLISION ALIGN PASS player-x=%02X",
+                player_x))
+            live_aliens_at_start = count_live_aliens()
+            post_game_key("{SPACE}", "SPACE (fire)", "waiting for bullet launch")
+        end
+        return true
     end
 
     if phase == "waiting for bullet launch" then
@@ -844,7 +907,7 @@ local function verify_game_input()
                 state.player_x))
             print("MC-10 game regression: PASS")
             phase = "complete"
-            machine:exit()
+            if on_pass then on_pass() else machine:exit() end
             return true
         end
         return nil, state_error or "restart did not restore the opening game state"
@@ -877,6 +940,14 @@ frame_subscription = emu.add_machine_frame_notifier(function()
 
     if exec_sent and frame % 120 == 0 then
         trace_state("waiting")
+    end
+
+    if exec_sent and not calibration_accept_sent
+        and read_byte(GAME_CAL_MODE) == 1
+        and read_byte(GAME_DEMO_TICK) ~= 0 and calibration_ready() then
+        write_byte(GAME_CAL_COMMAND, 0x02)
+        calibration_accept_sent = true
+        print(string.format("MC-10 MAME host command accepts startup calibration at frame %d", frame))
     end
 
     if exec_sent and phase ~= "complete" and frame <= phase_deadline and game_main_loop_active() then

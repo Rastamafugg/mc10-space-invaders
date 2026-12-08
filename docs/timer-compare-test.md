@@ -28,20 +28,21 @@ latency.
 
 `src/timing-calibrator.s` is a separate `$5000` cassette program for tuning
 the compare schedule while the machine is running. It starts with the verified
-period `$3A56` and phase `$0000`, displays both values and a live compare-event
-counter in its alpha diagnostic mode, and toggles P2.0 on every output compare.
+period `$3A56` and phase `$0000`, and its first screen is a continuously
+alternating mixed-frame witness. The alpha diagnostic mode displays both values
+and a live compare-event counter. P2.0 toggles on every output compare.
 The MC-10 cannot read `FS`, so the program cannot select the correct phase
 without an external connection. Use P2.0 and the MC6847 `FS` signal as the two
 channels of a scope or logic analyzer.
 
 | Key | Action |
 | --- | --- |
-| `A` / `D` | Decrease or increase period by one E clock; in sweep mode, decrease or increase box height by four CG3 rows |
-| `W` / `S` | In manual mode, move the full-width band; otherwise change phase by eight E clocks; in sweep mode, move the box bias up or down by four CG3 rows |
+| `A` / `D` | In mixed mode, decrease or increase workload rows; otherwise change period by one E clock; in sweep mode, change box height by four CG3 rows |
+| `W` / `S` | In mixed mode, change only phase by eight E clocks; in alpha or drift mode, change phase; in sweep mode, move the box bias by four CG3 rows |
 | `R` | Re-arm the next compare from the current counter |
-| `Space` | Reset the event counter and marker |
-| `M` | Cycle manual band, alpha values, raster drift, and phase sweep |
-| `P` | Pause or resume the phase sweep while in mode 3 |
+| `Space` | In mixed mode, select the next witness geometry; otherwise reset the event counter and marker |
+| `M` | Cycle mixed frame, alpha values, raster drift, and phase sweep |
+| `P` | In mixed mode, cycle `UNKNOWN`, `CLEAN`, and `TORN`; in mode 3, pause or resume the phase sweep |
 
 Build and launch it on a stock XRoar MC-10 with:
 
@@ -49,35 +50,38 @@ Build and launch it on a stock XRoar MC-10 with:
 .\space-invaders.ps1 calibrator-run
 ```
 
-This path does not require the MCX-128 ROM. The initial screen is the default
-manual workflow: a blue CG3 surface with a full-width green band near the top.
-The purpose of this mode is to locate the usable blank interval visually. Press
-`W` to move the band upward and `S` to move it downward. The manual band wraps
-continuously: after leaving the top it re-enters at the bottom when continuing
-upward, and after leaving the bottom it re-enters at the top when continuing
-downward. Continue until the band is just outside the visible picture, then
-record the current candidate phase using the alpha panel. The value shown in
-`PHASE` is a signed two's-complement E-clock offset.
+This path does not require the MCX-128 ROM. The initial screen is a blue CG3
+surface with a full-width alternating band near the top. The band changes
+between foreground and background patterns on each compare, making a mixed
+frame or torn update visible. `W` and `S` change only the signed phase. `A` and
+`D` change only the number of rows written. `Space` selects full-width band,
+ship-sized, shot-sized, or centered block geometry. `P` records the operator's
+current observation independently as `CLEAN` or `TORN`; the third press returns
+it to `UNKNOWN`. The value shown in `PHASE` is a signed two's-complement
+E-clock offset.
 
 Use the result as follows:
 
-1. Build and launch `calibrator-run`.
-2. Use `W`/`S` to move the band through the display and off either edge. The
-   transition where the band disappears identifies the candidate render-safe
-   interval.
-3. Press `M` once to enter the alpha panel and record `PERIOD` and `PHASE`.
-4. Copy those values into `TIMER_PERIOD` and `TIMER_PHASE` in `src/main.s`.
-5. Press `R` after a large period or phase change to re-anchor the next compare.
+1. Build and launch `calibrator-run` on the target machine.
+2. Adjust only `W`/`S` until the alternating mixed-frame witness is least
+   disruptive.
+3. Use `A`/`D` to find the largest workload that remains visually acceptable,
+   then repeat with the ship and shot geometries using `Space`.
+4. Press `P` to record the observed candidate as `CLEAN` or `TORN`.
+5. Press `M` once to enter the alpha panel and record `PERIOD` and `PHASE`.
+6. Copy those values into `TIMER_PERIOD` and `TIMER_PHASE` in `src/main.s`.
+7. Press `R` after a large period or phase change to re-anchor the next compare.
 
-In manual mode, `A` and `D` adjust the timer period by one E clock. They do not
-resize the visible band. `P` has no effect in manual, alpha, or drift mode. To
-use the sweep-specific controls, press `M` three times from the default screen
-and confirm `MODE: SWEEP`; then pause with `P` before changing the box with
-`A`/`D` or moving it with `W`/`S`.
+The mixed test deliberately keeps phase, geometry, workload, and the manual
+result tag independent. Changing one does not reset the others. To use the
+sweep-specific controls, press `M` three times from the default screen and
+confirm `MODE: SWEEP`; then pause with `P` before changing the box with `A`/`D`
+or moving it with `W`/`S`.
 
-The band is the primary operator workflow because its full width makes the
-visible boundary easy to identify. It does not claim that software has detected
-`FS`.
+The full-width band is the first witness because its large write workload makes
+partial-frame boundaries easy to identify. The ship and shot presets provide
+smaller workloads representative of moving game objects. The test does not
+claim that software has detected `FS`.
 
 To carry a measured setting into the game, copy the displayed `PERIOD` and
 `PHASE` values into `TIMER_PERIOD` and `TIMER_PHASE` in `src/main.s`. The
@@ -90,8 +94,9 @@ XRoar-only run cannot prove absolute FS phase.
 
 ### Visual witnesses
 
-From the default manual band, press `M` once for the readable alpha panel, twice
-for raster-drift mode, and three times for phase-sweep mode. Raster-drift mode
+From the default mixed-frame witness, press `M` once for the readable alpha
+panel, twice for raster-drift mode, and three times for phase-sweep mode.
+Raster-drift mode
 changes the display to MC6847 CG3
 with the GYBR palette, a blue background, and a green 16x8 pixel rectangle.
 The rectangle moves four pixels per compare and wraps at the right edge. The
@@ -111,7 +116,7 @@ the current candidate while inspecting the display. While paused, press `A` or
 the box upward or downward. The height is clamped to 4-48 CG3 rows and the
 vertical bias is clamped to -96 through +96 rows. The renderer clips rows that
 fall outside the visible surface, so the box can disappear above or below the
-screen. Press `P` again to resume the scan, or press `M` to return to manual
+screen. Press `P` again to resume the scan, or press `M` to return to mixed-frame
 mode.
 
 Changing height is useful for estimating the vertical duration of a safe
@@ -140,20 +145,22 @@ vertical-blank interrupt.
 ### MAME Lua pixel harness
 
 `scripts/mame-calibrator-regression.lua` provides the repeatable emulator-side
-check for this three-mode visual behavior. It enters `CLOADM`, starts the
-mounted cassette, waits for the image to reach its end, enters `EXEC`, and then
-performs this sequence:
+check for the mixed-frame test and the three diagnostic modes. It enters
+`CLOADM`, starts the mounted cassette, waits for the image to reach its end,
+enters `EXEC`, and then performs this sequence:
 
-1. Verify the alpha panel is green and contains no red or blue pixels.
-2. Press `M`, verify the blue CG3 surface and green drift witness, and require
+1. Verify the initial mixed-frame band, phase adjustment, pattern alternation,
+   row-workload decrease and restoration, ship geometry, and clean/torn tags.
+2. Press `M`, verify the alpha panel is green and contains no red or blue pixels.
+3. Press `M`, verify the blue CG3 surface and green drift witness, and require
    a changed pixel buffer on the second sample.
-3. Press `M`, verify the blue CG3 surface and red sweep witness, and require a
+4. Press `M`, verify the blue CG3 surface and red sweep witness, and require a
    changed pixel buffer on the second sample.
-4. Press `P`, require two identical pixel buffers while the sweep is paused.
-5. Press `A` and `D` and verify the sweep height decreases and returns to its
+5. Press `P`, require two identical pixel buffers while the sweep is paused.
+6. Press `A` and `D` and verify the sweep height decreases and returns to its
    original value. Press `W` and `S` and verify the vertical bias moves up and
    returns to its original value.
-6. Press `P` again and return with `M` to the manual band. The automated path
+7. Press `P` again and return with `M` to mixed-frame mode. The automated path
    also drives the box fully above and below the video surface and verifies
    that no red video bytes are written outside the visible box.
 

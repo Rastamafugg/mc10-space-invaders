@@ -6,9 +6,12 @@
 ; measurement, and provides one operator-facing calibration witness plus two
 ; advanced diagnostics:
 ;
-;   default: a full-width CG3 band moves with W/S as the candidate phase is
-;            changed. Moving the band beyond the visible raster marks a phase
-;            candidate for the render-safe interval.
+;   default: a continuously alternating mixed-frame test. W/S changes only
+;            phase, A/D changes only the write workload, Space selects only
+;            the test geometry, and P records only the manual clean/torn
+;            result. The first geometry is a full-width band so a partial
+;            update is easy to see; later presets include ship-sized and
+;            shot-sized regions.
 ;   M mode 2: a CG3 rectangle advances once per compare. A period error makes
 ;             the update phase drift relative to the display raster.
 ;   M mode 3: the compare phase is swept across one field while a rectangle
@@ -48,10 +51,11 @@ CAL_SWEEP_OFFSET_MIN EQU $A0         ; -$60 rows, permits a fully offscreen box
 CAL_SWEEP_OFFSET_MAX EQU $60         ; +$60 rows, permits a fully offscreen box
 CAL_RECT_SKIP   EQU     $001C           ; 32-byte line minus four bytes
 CAL_DRIFT_STEP  EQU     $04
-CAL_BAND_HEIGHT EQU     $04             ; full-width manual calibration band
-CAL_MANUAL_PHASE_STEP EQU $0270         ; about 1/24 field per W/S press
-CAL_MANUAL_TOP_OFFSCREEN EQU $FC        ; -4, one band height above row 0
-CAL_MANUAL_BOTTOM_OFFSCREEN EQU $60     ; row 96, immediately below surface
+CAL_BAND_HEIGHT EQU     $04             ; initial mixed-frame workload
+CAL_MIXED_PHASE_STEP EQU $0008          ; fine phase adjustment in E clocks
+CAL_MIXED_ROWS_MIN EQU $01
+CAL_MIXED_ROWS_MAX EQU $30
+CAL_SURFACE_BOTTOM EQU    $60           ; row 96, immediately below surface
 CAL_SWEEP_STEP  EQU     $0040
 CAL_SWEEP_HOLD_FRAMES EQU $08
 CAL_SWEEP_START EQU     $E2D5           ; -$1D2B, half a modeled field
@@ -75,7 +79,7 @@ CAL_SCREEN_H    EQU     $00ED
 CAL_SCREEN_L    EQU     $00EE
 CAL_VALUE_H     EQU     $00EF
 CAL_VALUE_L     EQU     $00F0
-CAL_MODE        EQU     $00F1       ; 0=manual band, 1=alpha, 2=drift, 3=sweep
+CAL_MODE        EQU     $00F1       ; 0=mixed frame, 1=alpha, 2=drift, 3=sweep
 CAL_RECT_X      EQU     $00F2
 CAL_RECT_Y      EQU     $00F3
 CAL_RECT_OLD_X  EQU     $00F4
@@ -83,10 +87,13 @@ CAL_RECT_OLD_Y  EQU     $00F5
 CAL_RECT_BYTE   EQU     $00F6
 CAL_SWEEP_ACTIVE EQU    $00F7
 CAL_SWEEP_HOLD  EQU     $00F8
-CAL_SWEEP_DIR   EQU     $00F9       ; 1=phase increasing, 0=decreasing
+CAL_RESULT      EQU     $00F9       ; 0=unset, 1=clean, 2=torn
 CAL_SWEEP_Y     EQU     $00FA
 CAL_SWEEP_HEIGHT_STATE EQU $00FB     ; sweep rectangle height in CG3 rows
 CAL_SWEEP_OFFSET EQU $00FC         ; signed vertical bias, -$60..+$60
+CAL_TEST_GEOMETRY EQU   $00FD       ; 0=band, 1=ship, 2=shot, 3=block
+CAL_TEST_BYTES EQU       $00FE       ; packed bytes per test row
+CAL_TEST_ROWS  EQU       $00FF       ; rows written by the mixed-frame test
 
         *       = $5000
 
@@ -104,10 +111,14 @@ start = *
         STAA    CAL_MARKER
         STAA    CAL_KEY_LATCH
         STAA    CAL_DIRTY
-        STAA    CAL_MODE                    ; manual band is the default workflow
+        STAA    CAL_MODE                    ; mixed-frame test is first
         STAA    CAL_SWEEP_ACTIVE
+        STAA    CAL_RESULT
+        STAA    CAL_TEST_GEOMETRY
+        LDAA    #CAL_BAND_HEIGHT
+        STAA    CAL_TEST_ROWS
 
-        ; Start with the operator-facing manual band. The vector is installed
+        ; Start with the operator-facing mixed-frame witness. The vector is installed
         ; only after screen initialization because it lives in screen RAM at
         ; $4206-$4208.
         JSR     cal_visual_initialize
@@ -168,12 +179,12 @@ cal_timer_done = *
         STAA    CAL_DIRTY
         RTI
 
-; A/D changes period by one E clock outside sweep mode. W/S changes phase by
-; eight E clocks in the alpha and drift modes, and by one visual band step in
-; manual mode. In sweep mode A/D changes the red box height and W/S changes
-; its signed vertical bias. Pause with P before making geometry adjustments
-; when inspecting one fixed candidate. R re-arms from the current counter.
-; M cycles manual, alpha, drift, and sweep modes. P pauses or resumes the
+; In mixed mode A/D changes only workload rows, W/S changes only phase, Space
+; changes only witness geometry, and P changes only the clean/torn result tag.
+; Outside mixed mode A/D changes period by one E clock and W/S changes phase
+; by eight E clocks. In sweep mode A/D changes the red box height and W/S
+; changes its signed vertical bias. R re-arms from the current counter.
+; M cycles mixed, alpha, drift, and sweep modes. P pauses or resumes the
 ; phase sweep in mode 3.
 ; Keys are edge-triggered; release a key before the next adjustment.
 cal_keyboard = *
@@ -191,12 +202,21 @@ cal_keyboard = *
         ORAA    #$01
         STAA    CAL_KEY_LATCH
         LDAA    CAL_MODE
+        BEQ     cal_key_a_mixed
         CMPA    #$03
         BEQ     cal_key_a_sweep
         LDD     CAL_PERIOD_H
         SUBD    #$0001
         STD     CAL_PERIOD_H
         JSR     cal_adjusted
+        BRA     cal_key_d
+cal_key_a_mixed = *
+        LDAA    CAL_TEST_ROWS
+        CMPA    #CAL_MIXED_ROWS_MIN
+        BEQ     cal_key_d
+        DECA
+        STAA    CAL_TEST_ROWS
+        JSR     cal_mixed_redraw
         BRA     cal_key_d
 cal_key_a_sweep = *
         LDAA    CAL_SWEEP_HEIGHT_STATE
@@ -223,12 +243,21 @@ cal_key_d = *
         ORAA    #$02
         STAA    CAL_KEY_LATCH
         LDAA    CAL_MODE
+        BEQ     cal_key_d_mixed
         CMPA    #$03
         BEQ     cal_key_d_sweep
         LDD     CAL_PERIOD_H
         ADDD    #$0001
         STD     CAL_PERIOD_H
         JSR     cal_adjusted
+        BRA     cal_key_w
+cal_key_d_mixed = *
+        LDAA    CAL_TEST_ROWS
+        CMPA    #CAL_MIXED_ROWS_MAX
+        BEQ     cal_key_w
+        INCA
+        STAA    CAL_TEST_ROWS
+        JSR     cal_mixed_redraw
         BRA     cal_key_w
 cal_key_d_sweep = *
         LDAA    CAL_SWEEP_HEIGHT_STATE
@@ -254,7 +283,7 @@ cal_key_w = *
         ORAA    #$04
         STAA    CAL_KEY_LATCH
         LDAA    CAL_MODE
-        BEQ     cal_key_w_manual
+        BEQ     cal_key_w_mixed
         CMPA    #$03
         BEQ     cal_key_w_sweep
         LDD     CAL_PHASE_H
@@ -264,32 +293,20 @@ cal_key_w = *
         BRA     cal_key_s
 cal_key_w_sweep = *
         LDAA    CAL_SWEEP_OFFSET
-        SUBA    #$04
-        CMPA    #CAL_SWEEP_OFFSET_MAX
-        BCS     cal_key_w_sweep_store
-        BEQ     cal_key_w_sweep_store
         CMPA    #CAL_SWEEP_OFFSET_MIN
-        BCS     cal_key_w_sweep_clamp
+        BEQ     cal_key_w_sweep_wrap
+        SUBA    #$04
         BRA     cal_key_w_sweep_store
-cal_key_w_sweep_clamp = *
-        LDAA    #CAL_SWEEP_OFFSET_MIN
+cal_key_w_sweep_wrap = *
+        LDAA    #CAL_SWEEP_OFFSET_MAX
 cal_key_w_sweep_store = *
         STAA    CAL_SWEEP_OFFSET
         JSR     cal_sweep_redraw
         BRA     cal_key_s
-cal_key_w_manual = *
+cal_key_w_mixed = *
         LDD     CAL_PHASE_H
-        SUBD    #CAL_MANUAL_PHASE_STEP
+        SUBD    #CAL_MIXED_PHASE_STEP
         STD     CAL_PHASE_H
-        LDAA    CAL_RECT_Y
-        CMPA    #CAL_MANUAL_TOP_OFFSCREEN
-        BEQ     cal_key_w_manual_wrap
-        SUBA    #CAL_BAND_HEIGHT
-        BRA     cal_key_w_manual_store
-cal_key_w_manual_wrap = *
-        LDAA    #CAL_MANUAL_BOTTOM_OFFSCREEN
-cal_key_w_manual_store = *
-        STAA    CAL_RECT_Y
         JSR     cal_adjusted
         BRA     cal_key_s
 cal_key_w_up = *
@@ -308,7 +325,7 @@ cal_key_s = *
         ORAA    #$08
         STAA    CAL_KEY_LATCH
         LDAA    CAL_MODE
-        BEQ     cal_key_s_manual
+        BEQ     cal_key_s_mixed
         CMPA    #$03
         BEQ     cal_key_s_sweep
         LDD     CAL_PHASE_H
@@ -318,32 +335,20 @@ cal_key_s = *
         BRA     cal_key_r
 cal_key_s_sweep = *
         LDAA    CAL_SWEEP_OFFSET
-        ADDA    #$04
         CMPA    #CAL_SWEEP_OFFSET_MAX
-        BCS     cal_key_s_sweep_store
-        BEQ     cal_key_s_sweep_store
-        CMPA    #CAL_SWEEP_OFFSET_MIN
-        BCS     cal_key_s_sweep_clamp
+        BEQ     cal_key_s_sweep_wrap
+        ADDA    #$04
         BRA     cal_key_s_sweep_store
-cal_key_s_sweep_clamp = *
-        LDAA    #CAL_SWEEP_OFFSET_MAX
+cal_key_s_sweep_wrap = *
+        LDAA    #CAL_SWEEP_OFFSET_MIN
 cal_key_s_sweep_store = *
         STAA    CAL_SWEEP_OFFSET
         JSR     cal_sweep_redraw
         BRA     cal_key_r
-cal_key_s_manual = *
+cal_key_s_mixed = *
         LDD     CAL_PHASE_H
-        ADDD    #CAL_MANUAL_PHASE_STEP
+        ADDD    #CAL_MIXED_PHASE_STEP
         STD     CAL_PHASE_H
-        LDAA    CAL_RECT_Y
-        CMPA    #CAL_MANUAL_BOTTOM_OFFSCREEN
-        BEQ     cal_key_s_manual_wrap
-        ADDA    #CAL_BAND_HEIGHT
-        BRA     cal_key_s_manual_store
-cal_key_s_manual_wrap = *
-        LDAA    #CAL_MANUAL_TOP_OFFSCREEN
-cal_key_s_manual_store = *
-        STAA    CAL_RECT_Y
         JSR     cal_adjusted
         BRA     cal_key_r
 cal_key_s_up = *
@@ -380,6 +385,8 @@ cal_key_space = *
         BNE     cal_key_m
         ORAA    #$20
         STAA    CAL_KEY_LATCH
+        LDAA    CAL_MODE
+        BEQ     cal_key_space_mixed
         SEI
         CLRA
         STAA    CAL_EVENTS_H
@@ -389,6 +396,16 @@ cal_key_space = *
         CLI
         LDAA    #$01
         STAA    CAL_DIRTY
+        BRA     cal_key_m
+cal_key_space_mixed = *
+        LDAA    CAL_TEST_GEOMETRY
+        INCA
+        CMPA    #$04
+        BCS     cal_key_space_mixed_store
+        CLRA
+cal_key_space_mixed_store = *
+        STAA    CAL_TEST_GEOMETRY
+        JSR     cal_mixed_redraw
         BRA     cal_key_m
 cal_key_space_up = *
         LDAA    CAL_KEY_LATCH
@@ -423,11 +440,25 @@ cal_key_p = *
         ORAA    #$80
         STAA    CAL_KEY_LATCH
         LDAA    CAL_MODE
+        BEQ     cal_key_p_mixed
         CMPA    #$03
         BNE     cal_key_p_done
         LDAA    CAL_SWEEP_ACTIVE
         EORA    #$01
         STAA    CAL_SWEEP_ACTIVE
+        LDAA    #$01
+        STAA    CAL_DIRTY
+        BRA     cal_key_p_done
+cal_key_p_mixed = *
+        ; Cycle the manual observation tag independently of phase, geometry,
+        ; and workload. 0=unset, 1=clean, 2=torn.
+        LDAA    CAL_RESULT
+        INCA
+        CMPA    #$03
+        BCS     cal_key_p_mixed_store
+        CLRA
+cal_key_p_mixed_store = *
+        STAA    CAL_RESULT
         LDAA    #$01
         STAA    CAL_DIRTY
 cal_key_p_done = *
@@ -447,7 +478,7 @@ cal_adjusted = *
         JSR     cal_rearm
         RTS
 
-; Cycle manual band -> alpha -> drift -> phase sweep -> manual band. The screen initialization is
+; Cycle mixed frame -> alpha -> drift -> phase sweep -> mixed frame. The screen initialization is
 ; performed with interrupts disabled because CG3 writes can overlap $4206-$4208.
 cal_mode_cycle = *
         SEI
@@ -513,24 +544,102 @@ cal_visual_initialize = *
         STAA    CAL_SWEEP_OFFSET
         LDAA    CAL_MODE
         CMPA    #$03
-        BEQ     cal_visual_sweep_init
+        BNE     cal_visual_not_sweep
+        JMP     cal_visual_sweep_init
+cal_visual_not_sweep = *
 
         CMPA    #$02
         BEQ     cal_visual_drift_init
 
-        ; Manual mode starts with an upper-edge, full-width green band. W/S moves
-        ; it four scan rows and changes the candidate phase by about 1/24 field.
-        LDAA    #$08
-        STAA    CAL_RECT_Y
-        STAA    CAL_RECT_OLD_Y
+        ; Mode zero starts with the mixed-frame test. Geometry, workload, and
+        ; phase are independent; the initial geometry is a full-width band.
+        JSR     cal_mixed_select_geometry
         CLRA
         STAA    CAL_RECT_BYTE
-        JSR     cal_draw_band
+        JSR     cal_mixed_draw
+        RTS
+
+; Select a mixed-frame witness geometry without changing its phase or row
+; count. Space cycles these presets while A/D changes the row workload.
+cal_mixed_select_geometry = *
+        LDAA    CAL_TEST_GEOMETRY
+        BEQ     cal_mixed_geometry_band
+        CMPA    #$01
+        BEQ     cal_mixed_geometry_ship
+        CMPA    #$02
+        BEQ     cal_mixed_geometry_shot
+
+        ; Four-byte center block, matching the existing drift witness.
+        LDAA    #$38
+        STAA    CAL_RECT_X
+        LDAA    #$2C
+        STAA    CAL_RECT_Y
+        LDAA    #CAL_RECT_BYTES
+        STAA    CAL_TEST_BYTES
+        RTS
+cal_mixed_geometry_band = *
+        CLRA
+        STAA    CAL_RECT_X
+        LDAA    #$08
+        STAA    CAL_RECT_Y
+        LDAA    #$20
+        STAA    CAL_TEST_BYTES
+        RTS
+cal_mixed_geometry_ship = *
+        LDAA    #$0F                    ; same packed X and Y as the game ship
+        STAA    CAL_RECT_X
+        LDAA    #$52
+        STAA    CAL_RECT_Y
+        LDAA    #$03
+        STAA    CAL_TEST_BYTES
+        RTS
+cal_mixed_geometry_shot = *
+        LDAA    #$3C
+        STAA    CAL_RECT_X
+        LDAA    #$3C
+        STAA    CAL_RECT_Y
+        LDAA    #$01
+        STAA    CAL_TEST_BYTES
+        RTS
+
+; Draw the current mixed-frame geometry using the selected row workload.
+cal_mixed_draw = *
+        LDAA    CAL_TEST_ROWS
+        STAA    CAL_SWEEP_HEIGHT_STATE
+        LDAA    CAL_TEST_GEOMETRY
+        BEQ     cal_mixed_draw_band
+        JSR     cal_draw_rect
+        RTS
+cal_mixed_draw_band = *
+        JSR     cal_draw_mixed_band
+        RTS
+
+; Alternate the test pattern every compare. A full-width band makes a partial
+; frame boundary obvious; the other presets reproduce smaller game regions.
+cal_mixed_tick = *
+        LDAA    CAL_RECT_BYTE
+        EORA    #$FF
+        STAA    CAL_RECT_BYTE
+        JSR     cal_mixed_draw
+        RTS
+
+; Apply a new geometry or row count without leaving stale witness pixels.
+cal_mixed_redraw = *
+        SEI
+        JSR     cal_mixed_select_geometry
+        JSR     cal_clear_cg3
+        JSR     cal_mixed_draw
+        JSR     cal_install_vector
+        CLI
+        LDAA    #$01
+        STAA    CAL_DIRTY
         RTS
 
 cal_visual_drift_init = *
         LDAA    #CAL_RECT_HEIGHT
         STAA    CAL_SWEEP_HEIGHT_STATE
+        LDAA    #CAL_RECT_BYTES
+        STAA    CAL_TEST_BYTES
         LDAA    #$08
         STAA    CAL_RECT_X
         STAA    CAL_RECT_OLD_X
@@ -547,13 +656,14 @@ cal_visual_drift_init = *
 cal_visual_sweep_init = *
         LDAA    #CAL_RECT_HEIGHT
         STAA    CAL_SWEEP_HEIGHT_STATE
+        LDAA    #CAL_RECT_BYTES
+        STAA    CAL_TEST_BYTES
         CLRA
         STAA    CAL_SWEEP_OFFSET
         LDD     #CAL_SWEEP_START
         STD     CAL_PHASE_H
         LDAA    #$01
         STAA    CAL_SWEEP_ACTIVE
-        STAA    CAL_SWEEP_DIR
         LDAA    #CAL_SWEEP_HOLD_FRAMES
         STAA    CAL_SWEEP_HOLD
         LDAA    #$08
@@ -592,37 +702,38 @@ cal_clear_cg3_page_again = *
         BNE     cal_clear_cg3_pages
         RTS
 
-; Draw a full-width horizontal band. CAL_RECT_Y is a wrapped manual visual
-; coordinate: rows $00-$5F are visible, $60 is immediately below the 96-row
-; surface, and $FC is one band height above row 0. Other offscreen values draw
-; nothing. Manual movement explicitly wraps between $FC and $60.
-cal_draw_band = *
+; Draw a full-width mixed-frame band. CAL_RECT_Y is a positive top coordinate;
+; rows $00-$5F are visible and $60 is immediately below the 96-row surface.
+; The mixed test uses a bounded visible band, while the sweep owns its
+; offscreen clipping behavior.
+cal_draw_mixed_band = *
         LDAA    CAL_RECT_Y
         CMPA    #$60
-        BCS     cal_draw_band_visible
+        BCS     cal_draw_mixed_band_visible
         RTS
-cal_draw_band_visible = *
+cal_draw_mixed_band_visible = *
         LDAB    #$20
         MUL
         ADDD    #SCREEN
         STD     CAL_SCREEN_H
-        LDAA    #CAL_BAND_HEIGHT
+        LDAA    CAL_TEST_ROWS
         STAA    CAL_TEMP
-cal_draw_band_row = *
+cal_draw_mixed_band_row = *
         LDX     CAL_SCREEN_H
         LDAA    CAL_RECT_BYTE
         LDAB    #$20
-cal_draw_band_byte = *
+cal_draw_mixed_band_byte = *
         STAA    0,X
         INX
         DECB
-        BNE     cal_draw_band_byte
+        BNE     cal_draw_mixed_band_byte
         STX     CAL_SCREEN_H
         DEC     CAL_TEMP
-        BNE     cal_draw_band_row
+        BNE     cal_draw_mixed_band_row
         RTS
 
-; Draw a solid 16-pixel packed-CG3 rectangle at CAL_RECT_X/CAL_RECT_Y.
+; Draw a solid packed-CG3 rectangle at CAL_RECT_X/CAL_RECT_Y. The mixed-frame
+; mode selects CAL_TEST_BYTES; sweep and drift use the current preset width.
 ; CAL_RECT_Y is a signed top coordinate for sweep mode. Rows outside the
 ; 0..95 logical CG3 surface are clipped, allowing the witness to disappear
 ; above or below the visible picture without writing outside video RAM. The
@@ -642,7 +753,9 @@ cal_draw_rect_positive = *
         LDAA    #$60
         SUBA    CAL_RECT_Y
         CMPA    CAL_SWEEP_HEIGHT_STATE
-        BCS     cal_draw_rect_positive_count
+        BCC     cal_draw_rect_positive_height
+        BRA     cal_draw_rect_positive_count
+cal_draw_rect_positive_height = *
         LDAA    CAL_SWEEP_HEIGHT_STATE
 cal_draw_rect_positive_count = *
         STAA    CAL_TEMP
@@ -652,9 +765,7 @@ cal_draw_rect_negative = *
         INCA
         STAA    CAL_TEMP2
         CMPA    CAL_SWEEP_HEIGHT_STATE
-        BCS     cal_draw_rect_negative_count
-        BEQ     cal_draw_rect_done
-        RTS
+        BCC     cal_draw_rect_done
 cal_draw_rect_negative_count = *
         LDAA    CAL_SWEEP_HEIGHT_STATE
         SUBA    CAL_TEMP2
@@ -673,7 +784,7 @@ cal_draw_rect_address = *
 cal_draw_rect_row = *
         LDX     CAL_SCREEN_H
         LDAA    CAL_RECT_BYTE
-        LDAB    #CAL_RECT_BYTES
+        LDAB    CAL_TEST_BYTES
 cal_draw_rect_bytes = *
         STAA    0,X
         INX
@@ -700,6 +811,8 @@ cal_update_display = *
 cal_update_alpha = *
         JSR     cal_update_mode
         JSR     cal_update_sweep_status
+        JSR     cal_update_result
+        JSR     cal_update_test_info
         LDD     CAL_PERIOD_H
         LDX     #SCREEN+$48
         STX     CAL_SCREEN_H
@@ -714,51 +827,77 @@ cal_update_alpha = *
         JSR     cal_write_word
         RTS
 
+; Display the operator's observation independently from all test settings.
+cal_update_result = *
+        LDAA    CAL_RESULT
+        BEQ     cal_result_unknown
+        CMPA    #$01
+        BEQ     cal_result_clean
+        LDX     #cal_result_torn
+        BRA     cal_result_write
+cal_result_unknown = *
+        LDX     #cal_result_unknown_text
+        BRA     cal_result_write
+cal_result_clean = *
+        LDX     #cal_result_clean_text
+cal_result_write = *
+        LDAA    #$08
+        LDAB    #$0F
+        JSR     cal_write_line
+        RTS
+
+; Display the independently selected witness geometry and row workload.
+cal_update_test_info = *
+        LDAA    CAL_TEST_GEOMETRY
+        BEQ     cal_test_info_band
+        CMPA    #$01
+        BEQ     cal_test_info_ship
+        CMPA    #$02
+        BEQ     cal_test_info_shot
+        LDX     #cal_test_info_block
+        BRA     cal_test_info_write
+cal_test_info_band = *
+        LDX     #cal_test_info_band_text
+        BRA     cal_test_info_write
+cal_test_info_ship = *
+        LDX     #cal_test_info_ship_text
+        BRA     cal_test_info_write
+cal_test_info_shot = *
+        LDX     #cal_test_info_shot_text
+cal_test_info_write = *
+        LDAA    #$09
+        LDAB    #$0F
+        JSR     cal_write_line
+
+        LDX     #cal_test_rows_text
+        LDAA    #$0A
+        LDAB    #$0A
+        JSR     cal_write_line
+        LDAA    #$00
+        LDAB    CAL_TEST_ROWS
+        LDX     #SCREEN+$14A
+        STX     CAL_SCREEN_H
+        JSR     cal_write_word
+        RTS
+
 ; Process one compare event in a visual mode. The vector is restored after
 ; every CG3 update because it occupies visible CG3 RAM at $4206-$4208.
 cal_update_visual = *
         SEI
         LDAA    CAL_MODE
-        BEQ     cal_update_manual
+        BEQ     cal_update_mixed
         CMPA    #$02
         BEQ     cal_update_drift
         JSR     cal_sweep_tick
         BRA     cal_update_visual_done
-cal_update_manual = *
-        JSR     cal_manual_tick
+cal_update_mixed = *
+        JSR     cal_mixed_tick
         BRA     cal_update_visual_done
 cal_update_drift = *
         JSR     cal_drift_tick
 cal_update_visual_done = *
         JSR     cal_install_vector
         CLI
-        RTS
-
-; Draw the manual band at its current phase-selected position and erase the
-; old position only when it changed. Drawing the new band first avoids a blank
-; frame at the old position and leaves the initial band untouched on compares
-; where the operator has not moved it.
-cal_manual_tick = *
-        LDAA    CAL_RECT_Y
-        STAA    CAL_TEMP2
-        LDAA    CAL_RECT_OLD_Y
-        CMPA    CAL_TEMP2
-        BEQ     cal_manual_tick_done
-        LDAA    CAL_TEMP2
-        STAA    CAL_RECT_Y
-        CLRA
-        STAA    CAL_RECT_BYTE
-        JSR     cal_draw_band
-        LDAA    CAL_RECT_OLD_Y
-        STAA    CAL_RECT_Y
-        LDAA    #BACKGROUND_BYTE
-        STAA    CAL_RECT_BYTE
-        JSR     cal_draw_band
-        LDAA    CAL_TEMP2
-        STAA    CAL_RECT_Y
-        LDAA    CAL_RECT_Y
-        STAA    CAL_RECT_OLD_Y
-cal_manual_tick_done = *
         RTS
 
 ; Move the green marker one packed-pixel column per compare. The old marker
@@ -810,74 +949,36 @@ cal_sweep_active_body = *
         BNE     cal_sweep_draw
         LDAA    #CAL_SWEEP_HOLD_FRAMES
         STAA    CAL_SWEEP_HOLD
-        LDAA    CAL_SWEEP_DIR
-        BEQ     cal_sweep_decrease
-
+        ; Advance the candidate phase and wrap at +half-field. Negative
+        ; two's-complement values occupy the $8000-$FFFF range, so the sign
+        ; bit must be checked before comparing the positive endpoint.
         LDD     CAL_PHASE_H
         ADDD    #CAL_SWEEP_STEP
         STD     CAL_PHASE_H
         LDAA    CAL_PHASE_H
+        BMI     cal_sweep_advance_y
         CMPA    #$1D
-        BCS     cal_sweep_increase_y
-        BNE     cal_sweep_high_end
+        BCS     cal_sweep_advance_y
+        BNE     cal_sweep_wrap_phase
         LDAA    CAL_PHASE_L
         CMPA    #$2B
-        BCS     cal_sweep_increase_y
-cal_sweep_high_end = *
-        LDD     #CAL_SWEEP_END
-        STD     CAL_PHASE_H
-        CLRA
-        STAA    CAL_SWEEP_DIR
-        LDAA    #$50
-        STAA    CAL_SWEEP_Y
-        JSR     cal_rearm_locked
-        BRA     cal_sweep_draw
-
-cal_sweep_increase_y = *
-        LDAA    CAL_SWEEP_Y
-        ADDA    #$04
-        CMPA    #$50
-        BCS     cal_sweep_store_y_up
-        LDAA    #$50
-cal_sweep_store_y_up = *
-        STAA    CAL_SWEEP_Y
-        JSR     cal_rearm_locked
-        BRA     cal_sweep_draw
-
-cal_sweep_decrease = *
-        LDD     CAL_PHASE_H
-        SUBD    #CAL_SWEEP_STEP
-        STD     CAL_PHASE_H
-        LDAA    CAL_PHASE_H
-        CMPA    #$E2
-        BCS     cal_sweep_low_end
-        BNE     cal_sweep_decrease_y
-        LDAA    CAL_PHASE_L
-        CMPA    #$D5
-        BCS     cal_sweep_low_end
-        BNE     cal_sweep_decrease_y
-cal_sweep_low_end = *
+        BCS     cal_sweep_advance_y
+cal_sweep_wrap_phase = *
+        ; Wrap directly to the negative endpoint while preserving one
+        ; continuously increasing sweep direction.
         LDD     #CAL_SWEEP_START
         STD     CAL_PHASE_H
-        LDAA    #$01
-        STAA    CAL_SWEEP_DIR
-        LDAA    #$08
+cal_sweep_advance_y = *
+        LDAA    CAL_SWEEP_Y
+        ADDA    #CAL_BAND_HEIGHT
+        CMPA    #CAL_SURFACE_BOTTOM
+        BCS     cal_sweep_store_y
+        BEQ     cal_sweep_store_y
+        CLRA
+cal_sweep_store_y = *
         STAA    CAL_SWEEP_Y
         JSR     cal_rearm_locked
         BRA     cal_sweep_draw
-
-cal_sweep_decrease_y = *
-        LDAA    CAL_SWEEP_Y
-        SUBA    #$04
-        CMPA    #$08
-        BCS     cal_sweep_store_y_down
-        BEQ     cal_sweep_store_y_down
-        BRA     cal_sweep_rearm
-cal_sweep_store_y_down = *
-        LDAA    #$08
-        STAA    CAL_SWEEP_Y
-cal_sweep_rearm = *
-        JSR     cal_rearm_locked
 
 cal_sweep_draw = *
         JSR     cal_sweep_actual_y
@@ -951,31 +1052,31 @@ cal_write_static = *
         LDAA    #$00
         LDAB    #$14
         JSR     cal_write_line
-        LDX     #cal_manual_help
+        LDX     #cal_mixed_help
         LDAA    #$05
         LDAB    #$0F
         JSR     cal_write_line
         LDX     #cal_controls_1
         LDAA    #$06
-        LDAB    #$16
+        LDAB    #$12
         JSR     cal_write_line
         LDX     #cal_controls_2
         LDAA    #$07
-        LDAB    #$14
+        LDAB    #$0F
         JSR     cal_write_line
         RTS
 
 cal_update_mode = *
         LDAA    CAL_MODE
-        BEQ     cal_mode_manual_text
+        BEQ     cal_mode_mixed_text
         CMPA    #$01
         BEQ     cal_mode_alpha_text
         CMPA    #$02
         BEQ     cal_mode_drift_text
         LDX     #cal_mode_sweep
         BRA     cal_mode_write
-cal_mode_manual_text = *
-        LDX     #cal_mode_manual
+cal_mode_mixed_text = *
+        LDX     #cal_mode_mixed
         BRA     cal_mode_write
 cal_mode_alpha_text = *
         LDX     #cal_mode_alpha_label
@@ -990,7 +1091,7 @@ cal_mode_write = *
 
 cal_update_sweep_status = *
         LDAA    CAL_MODE
-        BEQ     cal_manual_status_help
+        BEQ     cal_mixed_status_help
         CMPA    #$01
         BEQ     cal_alpha_status_help
         CMPA    #$03
@@ -1008,8 +1109,8 @@ cal_sweep_status_help = *
 cal_alpha_status_help = *
         LDX     #cal_alpha_help
         BRA     cal_sweep_status_write
-cal_manual_status_help = *
-        LDX     #cal_manual_help
+cal_mixed_status_help = *
+        LDX     #cal_mixed_help
 cal_sweep_status_write = *
         LDAA    #$05
         LDAB    #$0F
@@ -1086,16 +1187,16 @@ cal_write_char = *
 
 cal_title = *
         DB      $06,$13,$20,$14,$09,$0D,$09,$0E,$07,$20,$03,$01,$0C,$09,$02,$12,$01,$14,$0F,$12
-cal_mode_manual = *
-        DB      $0D,$0F,$04,$05,$3A,$20,$0D,$01,$0E,$15,$01
+cal_mode_mixed = *
+	DB      $0D,$0F,$04,$05,$3A,$20,$0D,$09,$18,$05,$04
 cal_mode_alpha_label = *
         DB      $0D,$0F,$04,$05,$3A,$20,$01,$0C,$10,$08,$01
 cal_mode_drift = *
         DB      $0D,$0F,$04,$05,$3A,$20,$04,$12,$09,$06,$14
 cal_mode_sweep = *
         DB      $0D,$0F,$04,$05,$3A,$20,$13,$17,$05,$05,$10
-cal_manual_help = *
-        DB      $17,$2F,$13,$20,$0D,$0F,$16,$05,$20,$0D,$20,$0D,$0F,$04,$05
+cal_mixed_help = *
+        DB      $17,$2F,$13,$20,$10,$08,$01,$13,$05,$20,$10,$3A,$14,$01,$07
 cal_sweep_help = *
         DB      $01,$2F,$04,$20,$10,$05,$12,$09,$0F,$04,$20,$17,$2F,$13,$20
 cal_alpha_help = *
@@ -1105,9 +1206,26 @@ cal_sweep_run = *
 cal_sweep_stop = *
         DB      $10,$20,$12,$05,$19,$21,$13,$05,$20,$01,$2F,$04,$20,$13,$26
 cal_controls_1 = *
-        DB      $01,$2F,$04,$20,$10,$05,$12,$09,$0F,$04,$20,$20,$17,$2F,$13,$20,$01,$04,$10,$15,$13,$14
+        DB      $01,$2F,$04,$20,$13,$09,$1A,$05,$20,$13,$10,$01,$03,$05,$20,$07,$05,$0F
 cal_controls_2 = *
-        DB      $12,$20,$12,$05,$01,$12,$0D,$20,$20,$13,$10,$01,$03,$05,$20,$12,$05,$13,$05,$14
+        DB      $12,$20,$12,$05,$01,$12,$0D,$20,$0D,$20,$0D,$0F,$04,$05,$13
+
+cal_result_unknown_text = *
+        DB      $12,$05,$13,$15,$0C,$14,$3A,$20,$15,$0E,$0B,$0E,$0F,$17,$0E
+cal_result_clean_text = *
+        DB      $12,$05,$13,$15,$0C,$14,$3A,$20,$03,$0C,$05,$01,$0E,$20,$20
+cal_result_torn = *
+        DB      $12,$05,$13,$15,$0C,$14,$3A,$20,$14,$0F,$12,$0E,$20,$20,$20
+cal_test_info_band_text = *
+        DB      $07,$05,$0F,$0D,$05,$14,$12,$19,$3A,$20,$02,$01,$0E,$04,$20
+cal_test_info_ship_text = *
+        DB      $07,$05,$0F,$0D,$05,$14,$12,$19,$3A,$20,$13,$08,$09,$10,$20
+cal_test_info_shot_text = *
+        DB      $07,$05,$0F,$0D,$05,$14,$12,$19,$3A,$20,$13,$08,$0F,$14,$20
+cal_test_info_block = *
+        DB      $07,$05,$0F,$0D,$05,$14,$12,$19,$3A,$20,$02,$0C,$0F,$03,$11
+cal_test_rows_text = *
+        DB      $12,$0F,$17,$13,$3A,$20,$20,$20,$20,$20
 
 cal_row_ptrs = *
         DW      SCREEN,SCREEN+$20,SCREEN+$40,SCREEN+$60

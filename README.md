@@ -34,6 +34,27 @@ From PowerShell:
 .\space-invaders.ps1 run
 ```
 
+The game starts with a CAL demo before accepting play. The demo renders the
+same moving sprites and formation-row dirty regions used during play. Press
+W/S to change phase, A/D to change the timer period, R to restore the nominal
+pair, and Enter to accept the current timing and start the game. For automatic
+MAME calibration, apply
+patches/mame0289-mc10-fs-write-probe.patch to a MAME 0.289 source tree, build
+that MAME binary, set MC10_MAME_TIMING, and run:
+
+    $env:MC10_MAME_TIMING = 'E:\path\to\instrumented\mame.exe'
+    .\scripts\mame-auto-calibrate.ps1
+
+From WSL, use the Linux launcher. It auto-detects the generated binary at
+`/mnt/e/tools/mame0289-mc10-fs-instrumented` when present, or use
+`MC10_MAME_TIMING=/path/to/mame` to select another Linux build:
+
+    bash scripts/mame-auto-calibrate.sh
+
+The sweep result is written to build/mame-auto-calibration.json. The probe
+layout and interpretation are documented in
+[the MAME instrumentation note](docs/mame-fs-instrumentation.md).
+
 The diagnostic utility is a separate target:
 
 ```powershell
@@ -48,14 +69,26 @@ The live field-timing calibrator is also separate:
 .\space-invaders.ps1 calibrator-run
 ```
 
+The CG3 one-bit audio experiment is separate from the game:
+
+```powershell
+.\space-invaders.ps1 audio
+.\space-invaders.ps1 audio-run
+```
+
+It alternates two pitches using a high-rate output-compare interrupt while
+retaining `$BFFF=$24/$A4` CG3 mode. See [audio experiment](docs/audio-experiment.md)
+for the measured emulator cadence, CPU cost, and physical-hardware checks.
+
 It displays the compare period, signed phase, and event count in its alpha
 diagnostic mode, and toggles P2.0 for external comparison with MC6847 FS. It
-does not require an MCX-128 ROM. The default screen is a blue CG3 surface with
-a full-width green band. Use `W`/`S` to move that band through the display and
-off an edge, then use the alpha panel to read the candidate phase. `M` cycles
-manual band, alpha values, raster drift, and phase sweep. In phase-sweep mode,
-`P` pauses or resumes the candidate scan; while paused, `A`/`D` changes the red
-box height and `W`/`S` moves it vertically.
+does not require an MCX-128 ROM. The first screen is a blue CG3 surface with a
+full-width alternating mixed-frame witness. In the initial mode, `W`/`S`
+changes only phase, `A`/`D` changes only workload rows, `Space` selects band,
+ship, shot, or block geometry, and `P` records `UNKNOWN`, `CLEAN`, or `TORN`.
+`M` cycles mixed frame, alpha values, raster drift, and phase sweep. In
+phase-sweep mode, `P` pauses or resumes the candidate scan; while paused,
+`A`/`D` changes the red box height and `W`/`S` moves it vertically.
 See [the calibrator procedure](docs/timer-compare-test.md#live-timing-calibrator)
 and its [visual-witness section](docs/timer-compare-test.md#visual-witnesses).
 
@@ -234,11 +267,12 @@ about every physical MC-10 or MCX-128 revision.
 The repository includes `scripts/mame-calibrator-regression.lua`, a permanent
 MAME-side test for the cassette-loaded timing calibrator. It posts the MC-10
 loader commands, starts the mounted cassette, waits for the complete transfer,
-posts `EXEC`, verifies the default manual band, cycles alpha, raster-drift, and
+posts `EXEC`, verifies the initial mixed-frame phase, alternating pattern,
+workload, geometry, and result controls, cycles alpha, raster-drift, and
 phase-sweep modes, and checks the rendered pixels after each transition. It
-also compares two frames for motion, compares two paused frames for zero
-change, verifies sweep-box height decrease/increase, vertical movement, both
-off-screen directions, and the final return to manual mode.
+also compares two paused frames for zero change, verifies sweep-box height
+decrease/increase, vertical movement, both off-screen directions, and the final
+return to mixed-frame mode.
 
 Build the calibrator, then run the harness from PowerShell. The ROM path below
 uses the MC-10 ROM supplied by the template checkout and the MAME ROM directory:
@@ -257,22 +291,27 @@ $mc10RomPath = 'E:\projects\ladybug\web\docker\roms;E:\tools\mame0289-bin\roms'
 ```
 
 The expected terminal result is `MC-10 calibrator regression: PASS`. The
-harness writes `mame-calibrator-manual-first.png`,
-`mame-calibrator-manual-second.png`, `mame-calibrator-alpha.png`,
+harness writes `mame-calibrator-mixed-first.png`,
+`mame-calibrator-mixed-second.png`, `mame-calibrator-alpha.png`,
+`mame-calibrator-mixed-rows-small.png`,
+`mame-calibrator-mixed-ship-geometry.png`,
+`mame-calibrator-mixed-shot-geometry.png`,
+`mame-calibrator-mixed-block-geometry.png`,
+`mame-calibrator-mixed-band-geometry.png`,
 `mame-calibrator-drift-first.png`, `mame-calibrator-drift-second.png`,
 `mame-calibrator-sweep-first.png`, `mame-calibrator-sweep-second.png`,
 `mame-calibrator-paused-first.png`, `mame-calibrator-paused-second.png`,
 `mame-calibrator-sweep-height-small.png`,
 `mame-calibrator-sweep-height-large.png`, `mame-calibrator-sweep-move-up.png`,
-`mame-calibrator-sweep-move-down.png`, and `mame-calibrator-return-manual.png`
+`mame-calibrator-sweep-move-down.png`, and
+`mame-calibrator-return-mixed.png`
 under
 `build/mame-snapshots/`. Pixel classification covers the full MAME capture,
 but render thresholds are applied to the active 256x192 MC-10 video region;
 the surrounding MAME border is not counted as video evidence. The harness
-uses MAME's `{ENTER}` and `{P}` key codes. The manual-band check also verifies
-that repeated `W` presses wrap from the top offscreen position to the bottom
-and reappear. In sweep mode, pause with `P` before using `A`/`D` to resize the
-box or `W`/`S` to move it. The harness also writes
+uses MAME's `{ENTER}` and `{P}` key codes. The mixed-frame check verifies
+that the witness alternates. In sweep mode, pause with
+`P` before using `A`/`D` to resize the box or `W`/`S` to move it. The harness also writes
 `mame-calibrator-sweep-offscreen-bottom.png` and
 `mame-calibrator-sweep-offscreen-top.png` after verifying that the box can
 leave the video surface without writing red pixels. Literal text such as `\n` or

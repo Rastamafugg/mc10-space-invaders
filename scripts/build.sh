@@ -25,13 +25,18 @@ case "$TARGET" in
         PREFIX="irq1-sanity"
         CASSETTE_NAME="IRQ1TEST"
         ;;
+    audio)
+        SOURCE="$ROOT/src/audio-experiment.s"
+        PREFIX="audio-experiment"
+        CASSETTE_NAME="AUDIOTST"
+        ;;
     check|clean)
         SOURCE="$ROOT/src/main.s"
         PREFIX="space-invaders"
         CASSETTE_NAME="SPACEINV"
         ;;
     *)
-        printf '%s\n' "Usage: scripts/build.sh {build|utility|calibrator|irq1|check|clean}" >&2
+        printf '%s\n' "Usage: scripts/build.sh {build|utility|calibrator|irq1|audio|check|clean}" >&2
         exit 2
         ;;
 esac
@@ -50,7 +55,7 @@ MAP="$BUILD_DIR/$PREFIX.map"
 CASSETTE="$BUILD_DIR/$PREFIX.c10"
 
 usage() {
-    printf '%s\n' "Usage: scripts/build.sh {build|utility|calibrator|irq1|check|clean}"
+    printf '%s\n' "Usage: scripts/build.sh {build|utility|calibrator|irq1|audio|check|clean}"
 }
 
 check_tools() {
@@ -108,7 +113,7 @@ clean() {
 }
 
 case "$TARGET" in
-    build|utility|calibrator|irq1) build ;;
+    build|utility|calibrator|irq1|audio) build ;;
     check) check ;;
     clean) clean ;;
     *) usage >&2; exit 2 ;;

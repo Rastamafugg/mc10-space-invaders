@@ -3,7 +3,7 @@
 -- The cassette image is mounted by MAME before this script starts.  The
 -- script controls only the emulated machine after startup: it enters CLOADM,
 -- starts the cassette, waits for the complete image, enters EXEC, verifies
--- the manual band workflow, cycles alpha and the two advanced diagnostic
+-- the initial mixed-frame workflow, cycles alpha and the two advanced diagnostic
 -- modes, exercises sweep-box height and vertical-position controls including
 -- both off-screen directions, and analyzes the rendered screen pixels.
 --
@@ -30,9 +30,14 @@ local CAL_EVENTS_H = 0x00E4
 local CAL_EVENTS_L = 0x00E5
 local CAL_RECT_Y = 0x00F3
 local CAL_RECT_X = 0x00F2
+local CAL_RECT_BYTE = 0x00F6
 local CAL_SWEEP_Y = 0x00FA
 local CAL_SWEEP_HEIGHT_STATE = 0x00FB
 local CAL_SWEEP_OFFSET = 0x00FC
+local CAL_RESULT = 0x00F9
+local CAL_TEST_GEOMETRY = 0x00FD
+local CAL_TEST_BYTES = 0x00FE
+local CAL_TEST_ROWS = 0x00FF
 
 local EXEC_MIN_FRAME = 2400
 local EXEC_TIMEOUT_FRAME = 7200
@@ -46,8 +51,8 @@ local ACTIVE_PIXELS = ACTIVE_WIDTH * ACTIVE_HEIGHT
 local ACTIVE_LEFT = 58
 local ACTIVE_TOP = 25
 
-local PHASE_WAIT_MANUAL = 1
-local PHASE_MANUAL_GAP = 2
+local PHASE_WAIT_MIXED_FIRST = 1
+local PHASE_MIXED_PHASE_GAP = 2
 local PHASE_WAIT_ALPHA = 3
 local PHASE_WAIT_DRIFT = 4
 local PHASE_DRIFT_GAP = 5
@@ -64,11 +69,18 @@ local PHASE_WAIT_OFFSCREEN_BOTTOM = 15
 local PHASE_WAIT_OFFSCREEN_TOP_START = 16
 local PHASE_WAIT_OFFSCREEN_TOP = 17
 local PHASE_WAIT_RESUME = 18
-local PHASE_WAIT_RETURN_MANUAL = 19
+local PHASE_WAIT_RETURN_MIXED = 19
 local PHASE_DONE = 20
-local PHASE_WAIT_MANUAL_WRAP_TOP = 21
-local PHASE_WAIT_MANUAL_WRAP_BOTTOM = 22
-local PHASE_WAIT_MANUAL_WRAP_REAPPEAR = 23
+local PHASE_WAIT_MIXED_ROWS_DOWN = 24
+local PHASE_WAIT_MIXED_ROWS_UP = 25
+local PHASE_WAIT_MIXED_GEOMETRY = 26
+local PHASE_WAIT_MIXED_RESULT_CLEAN = 27
+local PHASE_WAIT_MIXED_RESULT_TORN = 28
+local PHASE_WAIT_MIXED_PATTERN = 29
+local PHASE_WAIT_MIXED_PATTERN_DISPLAY = 30
+local PHASE_WAIT_MIXED_SHOT = 31
+local PHASE_WAIT_MIXED_BLOCK = 32
+local PHASE_WAIT_MIXED_BAND = 33
 
 assert(cassette, "MC-10 cassette device not found")
 assert(screen, "MC-10 screen device not found")
@@ -82,9 +94,9 @@ print("MC-10 keyboard: CLOADM{ENTER}")
 local frame = 0
 local started = false
 local exec_sent = false
-local phase = PHASE_WAIT_MANUAL
+local phase = PHASE_WAIT_MIXED_FIRST
 local deadline = ALPHA_FRAME + KEY_TIMEOUT_FRAMES
-local manual_first = nil
+local mixed_first = nil
 local drift_first = nil
 local sweep_first = nil
 local paused_first = nil
@@ -92,7 +104,10 @@ local paused_height = nil
 local paused_offset = nil
 local paused_sweep_y = nil
 local offscreen_target = nil
-local manual_wrap_expected = nil
+local mixed_phase_initial = nil
+local mixed_phase = nil
+local mixed_pattern = nil
+local return_mixed_ready_frame = nil
 local failed = false
 local tape_end_frame = nil
 
@@ -323,31 +338,28 @@ local function sample_cg3_background(label)
     return metrics
 end
 
-local function sample_manual(label)
+local function sample_mixed(label)
     if read_byte(CAL_MODE) ~= 0 then
         return nil
     end
     save_snapshot("mame-calibrator-" .. label)
     local metrics = analyze_pixels()
-    local band = count_region(
-        metrics,
-        "green",
-        ACTIVE_LEFT,
-        ACTIVE_TOP,
-        ACTIVE_LEFT + ACTIVE_WIDTH,
-        ACTIVE_TOP + ACTIVE_HEIGHT)
-    if metrics.counts.blue < ACTIVE_PIXELS * 0.90 or band < 512 then
+    local witness = metrics.counts.green + metrics.counts.red
+    if metrics.counts.blue < ACTIVE_PIXELS * 0.90 or witness < 128 then
         return nil
     end
     print_metrics(label, metrics)
     print(string.format(
-        "MC-10 pixels: manual band y=%02X green-active=%d",
-        read_byte(CAL_RECT_Y),
-        band))
+        "MC-10 pixels: mixed test geometry=%02X bytes=%02X rows=%02X pattern=%02X witness=%d",
+        read_byte(CAL_TEST_GEOMETRY),
+        read_byte(CAL_TEST_BYTES),
+        read_byte(CAL_TEST_ROWS),
+        read_byte(CAL_RECT_BYTE),
+        witness))
     return metrics
 end
 
-local function manual_band_memory_ready()
+local function mixed_memory_ready()
     local y = read_byte(CAL_RECT_Y)
     if y >= 0x60 then
         return false
@@ -374,13 +386,17 @@ local function trace_state(label)
     local pc_entry = cpu.state["PC"] or cpu.state["CURPC"] or cpu.state["rPC"]
     local pc = pc_entry and pc_entry.value or -1
     print(string.format(
-        "MC-10 trace: %s pc=%04X mode=%02X active=%02X rect=%02X/%02X sweep-y=%02X height=%02X offset=%02X red4138=%02X period=%04X phase=%04X events=%04X tape=%.2f/%.2f playing=%s posting=%s empty=%s",
+        "MC-10 trace: %s pc=%04X mode=%02X active=%02X rect=%02X/%02X geo=%02X bytes=%02X rows=%02X result=%02X sweep-y=%02X height=%02X offset=%02X red4138=%02X period=%04X phase=%04X events=%04X tape=%.2f/%.2f playing=%s posting=%s empty=%s",
         label,
         pc,
         read_byte(CAL_MODE),
         read_byte(CAL_SWEEP_ACTIVE),
         read_byte(CAL_RECT_X),
         read_byte(CAL_RECT_Y),
+        read_byte(CAL_TEST_GEOMETRY),
+        read_byte(CAL_TEST_BYTES),
+        read_byte(CAL_TEST_ROWS),
+        read_byte(CAL_RESULT),
         read_byte(CAL_SWEEP_Y),
         read_byte(CAL_SWEEP_HEIGHT_STATE),
         read_byte(CAL_SWEEP_OFFSET),
@@ -424,89 +440,195 @@ frame_subscription = emu.add_machine_frame_notifier(function()
         return
     end
 
-    if phase == PHASE_WAIT_MANUAL then
+    if phase == PHASE_WAIT_MIXED_FIRST then
         if frame >= ALPHA_FRAME then
-            manual_first = sample_manual("manual-first")
-            if manual_first then
-                post_key("S", "S move manual band", PHASE_MANUAL_GAP)
-            elseif manual_band_memory_ready() then
-                save_snapshot("mame-calibrator-manual-first-memory")
+            if read_byte(CAL_TEST_GEOMETRY) ~= 0
+                or read_byte(CAL_TEST_BYTES) ~= 0x20
+                or read_byte(CAL_TEST_ROWS) ~= 4 then
+                fail(string.format(
+                    "mixed test did not start with band geometry: geometry=%02X bytes=%02X rows=%02X",
+                    read_byte(CAL_TEST_GEOMETRY),
+                    read_byte(CAL_TEST_BYTES),
+                    read_byte(CAL_TEST_ROWS)))
+            end
+            mixed_first = sample_mixed("mixed-first")
+            if mixed_first then
+                mixed_phase_initial = read_word(CAL_PHASE_H)
+                post_key("S", "S adjust mixed-test phase", PHASE_MIXED_PHASE_GAP)
+            elseif mixed_memory_ready() then
+                save_snapshot("mame-calibrator-mixed-first-memory")
                 print(string.format(
-                    "MC-10 state: manual band screen RAM pass y=%02X",
-                    read_byte(CAL_RECT_Y)))
-                manual_first = analyze_pixels()
-                post_key("S", "S move manual band", PHASE_MANUAL_GAP)
+                    "MC-10 state: mixed test screen RAM pass geometry=%02X",
+                    read_byte(CAL_TEST_GEOMETRY)))
+                mixed_first = analyze_pixels()
+                mixed_phase_initial = read_word(CAL_PHASE_H)
+                post_key("S", "S adjust mixed-test phase", PHASE_MIXED_PHASE_GAP)
             elseif frame > deadline then
                 local metrics = analyze_pixels()
-                print_metrics("manual-timeout", metrics)
-                trace_state("manual-timeout")
-                fail("initial manual band render was not visible")
+                print_metrics("mixed-timeout", metrics)
+                trace_state("mixed-timeout")
+                fail("initial mixed-frame witness was not visible")
             end
         end
-    elseif phase == PHASE_MANUAL_GAP then
+    elseif phase == PHASE_MIXED_PHASE_GAP then
+        if read_word(CAL_PHASE_H) ~= mixed_phase_initial then
+            mixed_phase = read_word(CAL_PHASE_H)
+            mixed_pattern = read_byte(CAL_RECT_BYTE)
+            deadline = frame + KEY_TIMEOUT_FRAMES
+            phase = PHASE_WAIT_MIXED_PATTERN
+        elseif frame > deadline then
+            fail("S did not change the independent mixed-test phase")
+        end
+    elseif phase == PHASE_WAIT_MIXED_PATTERN then
+        if read_byte(CAL_RECT_BYTE) ~= mixed_pattern then
+            deadline = frame + 2
+            phase = PHASE_WAIT_MIXED_PATTERN_DISPLAY
+        elseif frame > deadline then
+            fail("mixed-frame pattern did not alternate after a timer event")
+        end
+    elseif phase == PHASE_WAIT_MIXED_PATTERN_DISPLAY then
         if frame >= deadline then
-            local manual_second = sample_manual("manual-second")
-            if not manual_second and not manual_band_memory_ready() then
-                fail("manual band render disappeared before the second sample")
+            local mixed_second = sample_mixed("mixed-second")
+            if not mixed_second then
+                fail("mixed-frame witness disappeared before the second sample")
             end
-            local delta = manual_second and changed_pixels(manual_first, manual_second) or 0
-            if read_byte(CAL_RECT_Y) == 0x30 then
-                fail(string.format(
-                    "manual band did not move after S: changed=%d y=%02X",
-                    delta,
-                    read_byte(CAL_RECT_Y)))
-            end
+            local delta = changed_pixels(mixed_first, mixed_second)
             print(string.format(
-                "MC-10 pixels: manual band motion pass changed=%d y=%02X%s",
+                "MC-10 pixels: mixed-frame alternation pass pattern=%02X changed=%d phase=%04X",
+                read_byte(CAL_RECT_BYTE),
                 delta,
-                read_byte(CAL_RECT_Y),
-                manual_second and "" or " screen-RAM-verified"))
-            manual_wrap_expected = (read_byte(CAL_RECT_Y) - 4) % 0x100
-            post_key("W", "W continue manual band toward top wrap", PHASE_WAIT_MANUAL_WRAP_TOP)
+                read_word(CAL_PHASE_H)))
+            post_key("A", "A reduce mixed-test row workload", PHASE_WAIT_MIXED_ROWS_DOWN)
         end
-    elseif phase == PHASE_WAIT_MANUAL_WRAP_TOP then
-        if read_byte(CAL_RECT_Y) == manual_wrap_expected then
-            if manual_wrap_expected == 0xFC then
-                manual_wrap_expected = 0x60
-                post_key("W", "W wrap manual band to bottom offscreen", PHASE_WAIT_MANUAL_WRAP_BOTTOM)
-            else
-                manual_wrap_expected = (manual_wrap_expected - 4) % 0x100
-                post_key("W", "W continue manual band toward top wrap", PHASE_WAIT_MANUAL_WRAP_TOP)
+    elseif phase == PHASE_WAIT_MIXED_ROWS_DOWN then
+        if read_byte(CAL_TEST_ROWS) == 3 then
+            local resized = sample_mixed("mixed-rows-small")
+            if not resized then
+                fail("reduced mixed-test workload was not visible")
             end
+            print("MC-10 state: mixed-test row workload decrease pass rows=03")
+            post_key("D", "D restore mixed-test row workload", PHASE_WAIT_MIXED_ROWS_UP)
         elseif frame > deadline then
             fail(string.format(
-                "W did not move manual band to %02X, got %02X",
-                manual_wrap_expected,
-                read_byte(CAL_RECT_Y)))
+                "A did not reduce mixed-test rows to 03, got %02X",
+                read_byte(CAL_TEST_ROWS)))
         end
-    elseif phase == PHASE_WAIT_MANUAL_WRAP_BOTTOM then
-        if read_byte(CAL_RECT_Y) == manual_wrap_expected then
-            manual_wrap_expected = 0x5C
-            post_key("W", "W re-enter manual band from bottom", PHASE_WAIT_MANUAL_WRAP_REAPPEAR)
+    elseif phase == PHASE_WAIT_MIXED_ROWS_UP then
+        if read_byte(CAL_TEST_ROWS) == 4 then
+            print("MC-10 state: mixed-test row workload restore pass rows=04")
+            post_key("{SPACE}", "SPACE select ship-sized geometry", PHASE_WAIT_MIXED_GEOMETRY)
         elseif frame > deadline then
             fail(string.format(
-                "manual band did not wrap to bottom offscreen %02X, got %02X",
-                manual_wrap_expected,
-                read_byte(CAL_RECT_Y)))
+                "D did not restore mixed-test rows to 04, got %02X",
+                read_byte(CAL_TEST_ROWS)))
         end
-    elseif phase == PHASE_WAIT_MANUAL_WRAP_REAPPEAR then
-        if read_byte(CAL_RECT_Y) == manual_wrap_expected then
-            local wrapped = sample_manual("manual-wrap-reappear")
-            if wrapped or manual_band_memory_ready() then
-                print(string.format(
-                    "MC-10 pixels: manual band wrap pass top=%02X bottom=%02X reappear=%02X",
-                    0xFC,
-                    0x60,
+    elseif phase == PHASE_WAIT_MIXED_GEOMETRY then
+        if read_byte(CAL_TEST_GEOMETRY) == 1 then
+            if read_byte(CAL_TEST_BYTES) ~= 3 or read_byte(CAL_RECT_Y) ~= 0x52 then
+                fail(string.format(
+                    "ship geometry preset is wrong: bytes=%02X y=%02X",
+                    read_byte(CAL_TEST_BYTES),
                     read_byte(CAL_RECT_Y)))
-                post_key("M", "M to alpha values", PHASE_WAIT_ALPHA)
-            elseif frame > deadline then
-                fail("manual band did not reappear after bottom wrap")
             end
+            local ship = sample_mixed("mixed-ship-geometry")
+            if not ship then
+                fail("ship-sized mixed-frame witness was not visible")
+            end
+            print("MC-10 geometry: ship-sized mixed-frame preset pass")
+            post_key("P", "P mark current mixed candidate clean", PHASE_WAIT_MIXED_RESULT_CLEAN)
         elseif frame > deadline then
             fail(string.format(
-                "manual band did not reappear at %02X, got %02X",
-                manual_wrap_expected,
-                read_byte(CAL_RECT_Y)))
+                "SPACE did not select ship geometry, got %02X",
+                read_byte(CAL_TEST_GEOMETRY)))
+        end
+    elseif phase == PHASE_WAIT_MIXED_RESULT_CLEAN then
+        if read_byte(CAL_RESULT) == 1 then
+            print("MC-10 state: mixed clean result pass")
+            post_key("{SPACE}", "SPACE select shot-sized geometry", PHASE_WAIT_MIXED_SHOT)
+        elseif frame > deadline then
+            fail(string.format(
+                "P did not set clean result, got %02X",
+                read_byte(CAL_RESULT)))
+        end
+    elseif phase == PHASE_WAIT_MIXED_RESULT_TORN then
+        if read_byte(CAL_RESULT) == 2 then
+            print("MC-10 state: mixed torn result pass")
+            post_key("M", "M to alpha values", PHASE_WAIT_ALPHA)
+        elseif frame > deadline then
+            fail(string.format(
+                "P did not set torn result, got %02X",
+                read_byte(CAL_RESULT)))
+        end
+    elseif phase == PHASE_WAIT_MIXED_SHOT then
+        if read_byte(CAL_TEST_GEOMETRY) == 2 then
+            if read_byte(CAL_TEST_BYTES) ~= 1
+                or read_byte(CAL_RECT_X) ~= 0x3C
+                or read_byte(CAL_RECT_Y) ~= 0x3C
+                or read_byte(CAL_TEST_ROWS) ~= 4
+                or read_word(CAL_PHASE_H) ~= mixed_phase
+                or read_byte(CAL_RESULT) ~= 1 then
+                fail(string.format(
+                    "shot geometry changed an independent mixed-test field: bytes=%02X x=%02X y=%02X rows=%02X phase=%04X expected-phase=%04X result=%02X",
+                    read_byte(CAL_TEST_BYTES),
+                    read_byte(CAL_RECT_X),
+                    read_byte(CAL_RECT_Y),
+                    read_byte(CAL_TEST_ROWS),
+                    read_word(CAL_PHASE_H),
+                    mixed_phase,
+                    read_byte(CAL_RESULT)))
+            end
+            local shot = sample_mixed("mixed-shot-geometry")
+            if not shot then
+                fail("shot-sized mixed-frame witness was not visible")
+            end
+            print("MC-10 geometry: shot-sized mixed-frame preset pass")
+            post_key("{SPACE}", "SPACE select block geometry", PHASE_WAIT_MIXED_BLOCK)
+        elseif frame > deadline then
+            fail(string.format(
+                "SPACE did not select shot geometry, got %02X",
+                read_byte(CAL_TEST_GEOMETRY)))
+        end
+    elseif phase == PHASE_WAIT_MIXED_BLOCK then
+        if read_byte(CAL_TEST_GEOMETRY) == 3 then
+            if read_byte(CAL_TEST_BYTES) ~= 4
+                or read_byte(CAL_RECT_X) ~= 0x38
+                or read_byte(CAL_RECT_Y) ~= 0x2C
+                or read_byte(CAL_TEST_ROWS) ~= 4
+                or read_word(CAL_PHASE_H) ~= mixed_phase
+                or read_byte(CAL_RESULT) ~= 1 then
+                fail("block geometry changed an independent mixed-test field")
+            end
+            local block = sample_mixed("mixed-block-geometry")
+            if not block then
+                fail("block mixed-frame witness was not visible")
+            end
+            print("MC-10 geometry: block mixed-frame preset pass")
+            post_key("{SPACE}", "SPACE restore band geometry", PHASE_WAIT_MIXED_BAND)
+        elseif frame > deadline then
+            fail(string.format(
+                "SPACE did not select block geometry, got %02X",
+                read_byte(CAL_TEST_GEOMETRY)))
+        end
+    elseif phase == PHASE_WAIT_MIXED_BAND then
+        if read_byte(CAL_TEST_GEOMETRY) == 0 then
+            if read_byte(CAL_TEST_BYTES) ~= 0x20
+                or read_byte(CAL_RECT_X) ~= 0x00
+                or read_byte(CAL_RECT_Y) ~= 0x08
+                or read_byte(CAL_TEST_ROWS) ~= 4
+                or read_word(CAL_PHASE_H) ~= mixed_phase
+                or read_byte(CAL_RESULT) ~= 1 then
+                fail("band geometry changed an independent mixed-test field")
+            end
+            local band = sample_mixed("mixed-band-geometry")
+            if not band then
+                fail("restored mixed-frame band witness was not visible")
+            end
+            print("MC-10 geometry: band mixed-frame preset pass")
+            post_key("P", "P mark current mixed candidate torn", PHASE_WAIT_MIXED_RESULT_TORN)
+        elseif frame > deadline then
+            fail(string.format(
+                "SPACE did not restore band geometry, got %02X",
+                read_byte(CAL_TEST_GEOMETRY)))
         end
     elseif phase == PHASE_WAIT_ALPHA then
         if frame >= ALPHA_FRAME then
@@ -760,31 +882,56 @@ frame_subscription = emu.add_machine_frame_notifier(function()
         end
     elseif phase == PHASE_WAIT_RESUME then
         if read_byte(CAL_SWEEP_ACTIVE) == 1 then
-            post_key("M", "M return to manual band", PHASE_WAIT_RETURN_MANUAL)
+            post_key("M", "M return to mixed-frame test", PHASE_WAIT_RETURN_MIXED)
         elseif frame > deadline then
             fail("P did not resume phase sweep")
         end
-    elseif phase == PHASE_WAIT_RETURN_MANUAL then
+    elseif phase == PHASE_WAIT_RETURN_MIXED then
         if read_byte(CAL_MODE) == 0 then
-            local manual = sample_manual("return-manual")
-            if manual then
+            if not return_mixed_ready_frame then
+                return_mixed_ready_frame = frame + 30
+                return
+            end
+            if frame < return_mixed_ready_frame then
+                return
+            end
+            print(string.format(
+                "MC-10 state: return mixed fields geometry=%02X bytes=%02X rows=%02X x=%02X y=%02X",
+                read_byte(CAL_TEST_GEOMETRY),
+                read_byte(CAL_TEST_BYTES),
+                read_byte(CAL_TEST_ROWS),
+                read_byte(CAL_RECT_X),
+                read_byte(CAL_RECT_Y)))
+            if read_byte(CAL_TEST_GEOMETRY) ~= 0
+                or read_byte(CAL_TEST_BYTES) ~= 0x20
+                or read_byte(CAL_RECT_X) ~= 0x00
+                or read_byte(CAL_RECT_Y) ~= 0x08 then
+                fail(string.format(
+                    "return to mixed mode did not restore band geometry: geometry=%02X bytes=%02X x=%02X y=%02X",
+                    read_byte(CAL_TEST_GEOMETRY),
+                    read_byte(CAL_TEST_BYTES),
+                    read_byte(CAL_RECT_X),
+                    read_byte(CAL_RECT_Y)))
+            end
+            local mixed = sample_mixed("return-mixed")
+            if mixed then
                 trace_state("complete")
                 print("MC-10 calibrator regression: PASS")
                 phase = PHASE_DONE
                 machine:exit()
-            elseif manual_band_memory_ready() then
-                save_snapshot("mame-calibrator-return-manual")
+            elseif mixed_memory_ready() then
+                save_snapshot("mame-calibrator-return-mixed")
                 trace_state("complete-memory-verified")
-                print("MC-10 pixels: return-manual screen RAM band pass")
+                print("MC-10 pixels: return-mixed screen RAM pass")
                 print("MC-10 calibrator regression: PASS")
                 phase = PHASE_DONE
                 machine:exit()
             elseif frame > deadline then
-                trace_state("return-manual-timeout")
-                fail("return to manual mode changed the mode byte but not the rendered band")
+                trace_state("return-mixed-timeout")
+                fail("return to mixed mode changed the mode byte but not the rendered witness")
             end
         elseif frame > deadline then
-            fail("M did not cycle from phase sweep back to manual band mode")
+            fail("M did not cycle from phase sweep back to mixed-frame mode")
         end
     end
 end)
